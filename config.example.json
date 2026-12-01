@@ -2,6 +2,7 @@
   "proxy": "",
   "cookies_file": "",
   "output_dir": "/home/ubuntu/recordings",
+  "repair_with_finished_video": true,
   "poll_interval_seconds": 60,
   "channels": [
     {

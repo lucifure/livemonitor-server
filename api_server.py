@@ -55,6 +55,20 @@ def start_api(config, ctx):
                 pending.add(key)
                 work_queue.put((key, path, name))
 
+    def invalidate_media_cache(name):
+        """Drop duration and thumbnail entries for a recording after it is replaced."""
+        with cache_lock:
+            keys = [key for key in set(duration_cache) | pending if key[0] == name]
+            for key in keys:
+                duration_cache.pop(key, None)
+        for key in keys:
+            thumb = thumbnail_path(*key)
+            try:
+                if os.path.isfile(thumb):
+                    os.remove(thumb)
+            except OSError:
+                pass
+
     def media_worker():
         while True:
             key, fpath, name = work_queue.get()
@@ -184,6 +198,8 @@ def start_api(config, ctx):
                 items = []
                 if os.path.isdir(output_dir):
                     for entry in os.scandir(output_dir):
+                        if entry.name in (".repair", "live-originals"):
+                            continue
                         if entry.is_file():
                             if entry.is_symlink():
                                 continue
@@ -369,9 +385,11 @@ def start_api(config, ctx):
         server = ThreadingHTTPServer((bind, port), Handler)
     except OSError:
         thread = threading.Thread(target=serve_when_available, daemon=True)
+        thread.invalidate_media_cache = invalidate_media_cache
         thread.start()
         return thread
     server.daemon_threads = True
+    server.invalidate_media_cache = invalidate_media_cache
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"API listening on {bind}:{port}", flush=True)
     return server

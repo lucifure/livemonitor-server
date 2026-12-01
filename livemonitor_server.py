@@ -355,6 +355,216 @@ def _cookies_args():
     return ["--cookies", path] if path and os.path.isfile(path) else []
 
 
+def _run_repair_ytdlp(args, proxy, channel_name=None):
+    """Run one repair yt-dlp command with one direct retry for proxy failures."""
+    command = [YTDLP_BIN, "--no-update", "--force-ipv4"] + _cookies_args()
+    if proxy:
+        command += ["--proxy", proxy]
+    command += args
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    if proxy and result.returncode and "proxy" in output.lower():
+        if channel_name:
+            log(channel_name, "repair: proxy request failed; retrying directly")
+        direct = command[:]
+        index = direct.index("--proxy")
+        del direct[index:index + 2]
+        result = subprocess.run(direct, capture_output=True, text=True, timeout=180, check=False)
+        if channel_name and result.returncode == 0:
+            log(channel_name, "repair: direct retry succeeded")
+    return result
+
+
+def _repair_error_text(error):
+    parts = [str(error)]
+    for attr in ("stdout", "stderr", "output"):
+        value = getattr(error, attr, "")
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="replace")
+        parts.append(str(value or ""))
+    return " ".join(parts).lower()
+
+
+def _finished_video_info(video_id, proxy, channel_name=None):
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        result = _run_repair_ytdlp(
+            ["--skip-download", "--no-warnings", "--print", "%(duration)s %(live_status)s", url],
+            proxy, channel_name=channel_name)
+    except Exception as error:
+        if "private" in _repair_error_text(error) or "unavailable" in _repair_error_text(error):
+            return None, None, "unavailable"
+        raise
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    lowered = output.lower()
+    if "private" in lowered or "unavailable" in lowered:
+        return None, None, "unavailable"
+    if result.returncode:
+        return None, None, "error"
+    fields = (result.stdout or "").strip().split()
+    if len(fields) < 2:
+        return None, None, None
+    try:
+        duration = float(fields[0])
+    except (TypeError, ValueError):
+        return None, fields[-1], None
+    return duration, fields[-1], None
+
+
+def _audio_length_seconds(path):
+    result = subprocess.run(
+        [FFPROBE_BIN, "-v", "error", "-select_streams", "a:0", "-count_packets",
+         "-show_entries", "stream=nb_read_packets,sample_rate", "-of", "json", path],
+        capture_output=True, text=True, timeout=60, check=True)
+    streams = json.loads(result.stdout or "{}").get("streams", [])
+    if not streams:
+        raise ValueError("no audio stream")
+    packets = int(streams[0]["nb_read_packets"])
+    sample_rate = int(streams[0]["sample_rate"])
+    if sample_rate <= 0:
+        raise ValueError("invalid audio sample rate")
+    return packets * 1024 / sample_rate
+
+
+def _finished_video_repair_worker(channel_name, video_id, title, proxy, output_dir, quality,
+                                  recording_path, initial_wait=300, retry_wait=600, max_tries=36):
+    """Repair an incomplete live recording from its finished VOD, off the monitor thread."""
+    try:
+        time.sleep(initial_wait)
+        try:
+            recorded_seconds = _audio_length_seconds(recording_path)
+        except Exception as error:
+            log(channel_name, f"repair: cannot read recording audio length ({type(error).__name__})")
+            return
+
+        repair_dir = os.path.join(output_dir, ".repair")
+        downloads = 0
+        for attempt in range(1, max_tries + 1):
+            log(channel_name, f"repair: try {attempt}/{max_tries}; downloads {downloads}/3")
+            try:
+                stated_seconds, live_status, error_kind = _finished_video_info(video_id, proxy, channel_name)
+            except Exception as error:
+                log(channel_name, f"repair: metadata lookup failed ({type(error).__name__})")
+                stated_seconds, live_status, error_kind = None, None, None
+            if error_kind == "unavailable":
+                log(channel_name, "repair: video not available")
+                return
+            if live_status != "was_live" or stated_seconds is None:
+                duration_text = "n/a" if stated_seconds is None else f"{int(stated_seconds)}s"
+                log(channel_name, f"repair: metadata not ready (status={live_status or 'n/a'}; duration={duration_text})")
+            else:
+                diff = stated_seconds - recorded_seconds
+                if diff <= 20:
+                    log(channel_name, f"repair: recording complete (diff {int(round(diff))}s)")
+                    return
+                if downloads >= 3:
+                    log(channel_name, "repair: download limit reached (3/3)")
+                elif shutil.disk_usage(output_dir).free < 2 * 1024 ** 3:
+                    log(channel_name, "repair: download skipped (free disk under 2 GB)")
+                else:
+                    os.makedirs(repair_dir, exist_ok=True)
+                    repaired_path = os.path.join(repair_dir, f"{video_id}.mkv")
+                    try:
+                        if os.path.exists(repaired_path):
+                            os.remove(repaired_path)
+                        url = f"https://www.youtube.com/watch?v={video_id}"
+                        downloads += 1
+                        result = _run_repair_ytdlp(
+                            ["--no-warnings", "-f", format_selector(quality), "--remux-video", "mkv",
+                             "-o", repaired_path, url], proxy, channel_name=channel_name)
+                        output = f"{result.stdout or ''}\n{result.stderr or ''}"
+                        if "private" in output.lower() or "unavailable" in output.lower():
+                            log(channel_name, "repair: video not available")
+                            try:
+                                if os.path.exists(repaired_path):
+                                    os.remove(repaired_path)
+                            except OSError:
+                                pass
+                            return
+                        if result.returncode or not os.path.isfile(repaired_path):
+                            log(channel_name, f"repair: download {downloads}/3 failed (exit {result.returncode})")
+                        else:
+                            try:
+                                repaired_seconds = _audio_length_seconds(repaired_path)
+                            except Exception as error:
+                                repaired_seconds = None
+                                log(channel_name, f"repair: download verification failed ({type(error).__name__})")
+                            if (repaired_seconds is not None
+                                    and abs(stated_seconds - repaired_seconds) <= 20
+                                    and repaired_seconds > recorded_seconds):
+                                originals_dir = os.path.join(output_dir, "live-originals")
+                                os.makedirs(originals_dir, exist_ok=True)
+                                original_name = os.path.basename(recording_path)
+                                backup_path = os.path.join(originals_dir, original_name)
+                                if os.path.exists(backup_path):
+                                    stem, ext = os.path.splitext(original_name)
+                                    suffix = 1
+                                    while os.path.exists(backup_path):
+                                        backup_path = os.path.join(originals_dir, f"{stem}.repair-{suffix}{ext}")
+                                        suffix += 1
+                                os.replace(recording_path, backup_path)
+                                try:
+                                    os.replace(repaired_path, recording_path)
+                                except Exception:
+                                    os.replace(backup_path, recording_path)
+                                    raise
+                                invalidator = GLOBALS.get("invalidate_media_cache")
+                                if invalidator:
+                                    try:
+                                        invalidator(original_name)
+                                    except Exception as error:
+                                        log(channel_name, f"repair: cache invalidation failed ({type(error).__name__})")
+                                log(channel_name, f"repair: replaced recording ({int(recorded_seconds)}s -> {int(repaired_seconds)}s)")
+                                return
+                            if repaired_seconds is not None:
+                                reason = (f"length {int(repaired_seconds)}s differs from stated {int(stated_seconds)}s"
+                                          if abs(stated_seconds - repaired_seconds) > 20
+                                          else f"length {int(repaired_seconds)}s is not longer than recording {int(recorded_seconds)}s")
+                                log(channel_name, f"repair: download verification failed ({reason})")
+                        try:
+                            if os.path.exists(repaired_path):
+                                os.remove(repaired_path)
+                        except OSError:
+                            pass
+                    except Exception as error:
+                        if "private" in _repair_error_text(error) or "unavailable" in _repair_error_text(error):
+                            log(channel_name, "repair: video not available")
+                            try:
+                                if os.path.exists(repaired_path):
+                                    os.remove(repaired_path)
+                            except OSError:
+                                pass
+                            return
+                        log(channel_name, f"repair: download or replacement failed ({type(error).__name__})")
+                        try:
+                            if os.path.exists(repaired_path):
+                                os.remove(repaired_path)
+                        except OSError:
+                            pass
+            if attempt < max_tries:
+                time.sleep(retry_wait)
+        log(channel_name, f"repair: stopped after {max_tries}/{max_tries} tries")
+    except Exception as error:
+        log(channel_name, f"repair: worker failed ({type(error).__name__})")
+
+
+def _start_finished_video_repair(channel_name, video_id, title, proxy, output_dir, quality, recording_path):
+    if not GLOBALS.get("repair_with_finished_video", True):
+        return
+    if not recording_path or not recording_path.lower().endswith(".mkv"):
+        return
+    log(channel_name, "repair: scheduled (first try in 300s; up to 36 tries)")
+    worker = threading.Thread(
+        target=_finished_video_repair_worker,
+        args=(channel_name, video_id, title, proxy, output_dir, quality, recording_path),
+        daemon=True,
+    )
+    try:
+        worker.start()
+    except Exception as error:
+        log(channel_name, f"repair: could not start worker ({type(error).__name__})")
+
+
 def _looks_like_bot_check(text):
     text = (text or "").lower()
     return ("login_required" in text or "not a bot" in text
@@ -638,6 +848,9 @@ def record_stream(channel_name, video_id, title, proxy, output_dir, quality):
         set_state(channel_name, status="finalizing")
         finalized_path = finalize_recording_output(output_dir, base_name, channel_name)
         cleanup_empty_recording_files(output_dir, base_name)
+        if finalized_path and os.path.isfile(finalized_path):
+            _start_finished_video_repair(channel_name, video_id, title, proxy, output_dir,
+                                         quality, finalized_path)
         log_ytdlp_summary(channel_name, debug_path)
         if return_code and not stopped_by_user:
             usable_saved_file = (finalized_path is not None and finalized_path is not False
@@ -1061,6 +1274,7 @@ def main():
     GLOBALS["output_dir"] = config.get("output_dir", os.path.expanduser("~/recordings"))
     GLOBALS["poll_interval"] = int(config.get("poll_interval_seconds", 60))
     GLOBALS["min_free_gb"] = config.get("min_free_gb", 3)
+    GLOBALS["repair_with_finished_video"] = config.get("repair_with_finished_video", True)
     GLOBALS["cookies_file"] = config.get("cookies_file", "")
     cookies_path = GLOBALS["cookies_file"]
     if not cookies_path:
@@ -1075,7 +1289,7 @@ def main():
     if not channels:
         print("No channels configured in config.json.")
 
-    api_server.start_api(config, {
+    api = api_server.start_api(config, {
         "status": get_status,
         "logs": get_logs,
         "clear_logs": clear_logs,
@@ -1086,6 +1300,8 @@ def main():
         "pause_channel": pause_channel,
         "resume_channel": resume_channel,
     })
+    if api:
+        GLOBALS["invalidate_media_cache"] = api.invalidate_media_cache
 
     threads = [spawn_channel_thread(c) for c in channels]
     recovery = threading.Thread(target=recover_recordings,

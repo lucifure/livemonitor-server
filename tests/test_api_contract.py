@@ -82,6 +82,19 @@ def test_existing_api_response_shapes_and_status_codes(tmp_path):
         assert (status, json.loads(data)) == (200, {"removed": "alpha"})
 
 
+def test_recordings_list_excludes_repair_and_original_folders(tmp_path):
+    (tmp_path / "visible.mkv").write_bytes(b"recording")
+    (tmp_path / ".repair").mkdir()
+    (tmp_path / ".repair" / "download.mkv").write_bytes(b"temporary")
+    (tmp_path / "live-originals").mkdir()
+    (tmp_path / "live-originals" / "original.mkv").write_bytes(b"backup")
+    with api(tmp_path) as (server, _):
+        status, _, payload = request(server, "GET", "/recordings")
+    names = [row["name"] for row in json.loads(payload)["recordings"]]
+    assert status == 200
+    assert names == ["visible.mkv"]
+
+
 def test_auth_and_recording_status_codes(tmp_path):
     (tmp_path / "active.mp4").write_bytes(b"x")
     with api(tmp_path, active=("active",)) as (server, _):
@@ -211,6 +224,11 @@ def test_duration_worker_cache_and_thumbnail_lifecycle(tmp_path, monkeypatch):
         assert int(headers["Content-Length"]) == len(body) == 4
         assert len([c for c in calls if "ffprobe" in c]) == 1
         assert len([c for c in calls if "ffmpeg" in c]) == 1
+        server.invalidate_media_cache("clip.mp4")
+        status, _, _ = request(server, "GET", "/thumbnails/clip.mp4")
+        assert status == 404
+        request(server, "GET", "/recordings")
+        assert wait_for(lambda: len([c for c in calls if "ffprobe" in c]) == 2)
         status, _, payload = request(server, "DELETE", "/recordings/clip.mp4")
         assert status == 200
         assert not list(thumbs.glob("*.jpg"))
