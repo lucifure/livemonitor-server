@@ -2,6 +2,7 @@
 import json, os, re, shutil, signal, subprocess, threading, time
 from collections import deque
 from datetime import datetime
+from http.cookiejar import MozillaCookieJar
 
 import api_server
 from ytdlp_log_summary import summarize_ytdlp_log
@@ -172,6 +173,79 @@ def extract_player_response(html):
     if not match:
         return None
     return extract_balanced_json(html[match.start():], "=")
+
+
+STREAM_PROP_KEYS = (
+    "latencyClass", "isLowLatencyLiveStream", "isLiveDvrEnabled",
+    "isLiveContent", "startTimestamp",
+)
+
+
+def extract_stream_props(html):
+    """Extract selected stream properties from YouTube HTML without parsing the page."""
+    values = {}
+    for key in STREAM_PROP_KEYS:
+        match = re.search(
+            r'"' + re.escape(key) + r'"\s*:\s*("(?:\\.|[^"\\])*"|true|false|null|-?\d+(?:\.\d+)?)',
+            html,
+        )
+        if not match:
+            values[key] = "n/a"
+            continue
+        raw = match.group(1)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            value = raw
+        values[key] = "n/a" if value is None else str(value)
+    return values
+
+
+def _stream_props_worker(channel_name, video_id, proxy):
+    """Fetch and log stream properties off the recording thread."""
+    try:
+        import requests
+
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        options = {
+            "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            "timeout": 20,
+        }
+        cookie_path = GLOBALS.get("cookies_file", "")
+        if cookie_path and os.path.isfile(cookie_path):
+            cookie_jar = MozillaCookieJar(cookie_path)
+            cookie_jar.load(ignore_discard=True, ignore_expires=True)
+            options["cookies"] = cookie_jar
+
+        def request(using_proxy):
+            request_options = dict(options)
+            if using_proxy:
+                request_options["proxies"] = {"http": proxy, "https": proxy}
+            response = requests.get(url, **request_options)
+            if response.status_code != 200:
+                raise RuntimeError(f"HTTP {response.status_code}")
+            return response
+
+        try:
+            response = request(bool(proxy))
+        except Exception as error:
+            if not proxy or ("proxy" not in str(error).lower()
+                             and not isinstance(error, requests.exceptions.ProxyError)):
+                raise
+            response = request(False)
+
+        values = extract_stream_props(response.text)
+        log(channel_name, "stream-props: " + " ".join(
+            f"{label}={values[key]}" for label, key in (
+                ("latencyClass", "latencyClass"),
+                ("lowLatency", "isLowLatencyLiveStream"),
+                ("dvr", "isLiveDvrEnabled"),
+                ("liveContent", "isLiveContent"),
+                ("startTimestamp", "startTimestamp"),
+            )
+        ))
+    except Exception as error:
+        log(channel_name, f"stream-props: lookup failed ({type(error).__name__})")
 
 
 def check_live(channel_url, proxy, channel_name):
@@ -490,6 +564,8 @@ def record_stream(channel_name, video_id, title, proxy, output_dir, quality):
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, errors="replace", bufsize=1,
                                    start_new_session=True)
+        threading.Thread(target=_stream_props_worker,
+                         args=(channel_name, video_id, proxy), daemon=True).start()
         output_lines = deque(maxlen=200)
 
         reader = threading.Thread(target=read_process_output,

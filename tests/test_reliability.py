@@ -71,6 +71,26 @@ def bot_check_html():
     return "<script>ytInitialPlayerResponse=" + json.dumps(data) + ";</script>"
 
 
+def test_extract_stream_props_from_small_html_snippet():
+    html = ('<script>"latencyClass":"NORMAL", "isLowLatencyLiveStream":false, '
+            '"isLiveDvrEnabled":true, "isLiveContent":true, '
+            '"startTimestamp":"2026-11-26T17:29:01+00:00"</script>')
+    assert server.extract_stream_props(html) == {
+        "latencyClass": "NORMAL",
+        "isLowLatencyLiveStream": "False",
+        "isLiveDvrEnabled": "True",
+        "isLiveContent": "True",
+        "startTimestamp": "2026-11-26T17:29:01+00:00",
+    }
+    assert server.extract_stream_props("<html></html>") == {
+        "latencyClass": "n/a",
+        "isLowLatencyLiveStream": "n/a",
+        "isLiveDvrEnabled": "n/a",
+        "isLiveContent": "n/a",
+        "startTimestamp": "n/a",
+    }
+
+
 def response(text, status_code=200, url="https://www.youtube.com/@a/live"):
     return SimpleNamespace(status_code=status_code, text=text, url=url)
 
