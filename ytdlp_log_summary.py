@@ -40,7 +40,9 @@ def summarize_ytdlp_log(path, tail_lines=12, max_items=12, width=150):
     except OSError as error:
         return [f"ytdlp-summary: cannot read {name}: {error}"]
 
-    counts = Counter()
+    counts = Counter({key: 0 for key in ("skipped fragments", "not found", "retrying",
+                                        "http errors", "request failed", "errors",
+                                        "warnings")})
     lines = 0
     first_time = last_time = None
     version = formats = None
@@ -68,27 +70,29 @@ def summarize_ytdlp_log(path, tail_lines=12, max_items=12, width=150):
                 found = FORMATS.search(body)
                 if found:
                     formats = found.group(1)
-            found = SKIPPED.search(body)
-            if found:
+            skipped_match = SKIPPED.search(body)
+            if skipped_match:
                 counts["skipped fragments"] += 1
-                skipped.append((when, found.group(1)))
+                skipped.append((when, skipped_match.group(1)))
             found = PLAYABILITY.search(body)
             if found:
                 playability.append((when, found.group(1), found.group(2)))
             if "Downloading webpage" in body:
                 fetches.append(when)
             lowered = body.lower()
-            if "not found" in lowered:
-                counts["not found"] += 1
-            if "retrying" in lowered:
-                counts["retrying"] += 1
-            if "http error" in lowered:
-                counts["http errors"] += 1
-            if "fragment request failed" in lowered:
+            if skipped_match:
+                pass
+            elif "fragment request failed" in lowered:
                 counts["request failed"] += 1
-            if "error" in lowered and "[debug]" not in body:
+            elif "http error" in lowered:
+                counts["http errors"] += 1
+            elif "not found" in lowered:
+                counts["not found"] += 1
+            elif "retrying" in lowered:
+                counts["retrying"] += 1
+            elif "error" in lowered and "[debug]" not in body:
                 counts["errors"] += 1
-            if "warning" in lowered:
+            elif "warning" in lowered:
                 counts["warnings"] += 1
             if body.strip():
                 recent.append(f"{when} {_mask(body.strip())}")

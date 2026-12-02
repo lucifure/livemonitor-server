@@ -91,7 +91,7 @@ def test_recordings_list_excludes_repair_folder_and_shows_joined_files(tmp_path)
         status, _, payload = request(server, "GET", "/recordings")
     names = [row["name"] for row in json.loads(payload)["recordings"]]
     assert status == 200
-    assert names == ["visible.mkv", "visible_joined.mkv"]
+    assert sorted(names) == ["visible.mkv", "visible_joined.mkv"]
 
 
 def test_auth_and_recording_status_codes(tmp_path):

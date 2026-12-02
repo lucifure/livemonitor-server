@@ -38,6 +38,16 @@ def test_counts_and_lists(tmp_path):
     assert "webpage fetches 3, latest: 17:58:42, 18:09:11, 18:09:21" in out
 
 
+def test_one_line_counts_in_one_category(tmp_path):
+    line = ("[2026-11-13 18:08:38] [download] Got error: HTTP Error 404: Not Found. "
+            "Skipping fragment 131 ...")
+    out = "\n".join(summarize_ytdlp_log(write(tmp_path, line + "\n")))
+    assert "skipped fragments 1" in out
+    assert "not found 0" in out
+    assert "http errors 0" in out
+    assert "errors 0" in out
+
+
 def test_tail_stops_before_download_finished_and_masks_secrets(tmp_path):
     out = "\n".join(summarize_ytdlp_log(write(tmp_path, SAMPLE)))
     assert "last lines before the download finished:" in out
