@@ -82,17 +82,16 @@ def test_existing_api_response_shapes_and_status_codes(tmp_path):
         assert (status, json.loads(data)) == (200, {"removed": "alpha"})
 
 
-def test_recordings_list_excludes_repair_and_original_folders(tmp_path):
+def test_recordings_list_excludes_repair_folder_and_shows_joined_files(tmp_path):
     (tmp_path / "visible.mkv").write_bytes(b"recording")
+    (tmp_path / "visible_joined.mkv").write_bytes(b"repaired")
     (tmp_path / ".repair").mkdir()
     (tmp_path / ".repair" / "download.mkv").write_bytes(b"temporary")
-    (tmp_path / "live-originals").mkdir()
-    (tmp_path / "live-originals" / "original.mkv").write_bytes(b"backup")
     with api(tmp_path) as (server, _):
         status, _, payload = request(server, "GET", "/recordings")
     names = [row["name"] for row in json.loads(payload)["recordings"]]
     assert status == 200
-    assert names == ["visible.mkv"]
+    assert names == ["visible.mkv", "visible_joined.mkv"]
 
 
 def test_auth_and_recording_status_codes(tmp_path):

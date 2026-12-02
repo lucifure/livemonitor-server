@@ -198,7 +198,7 @@ def start_api(config, ctx):
                 items = []
                 if os.path.isdir(output_dir):
                     for entry in os.scandir(output_dir):
-                        if entry.name in (".repair", "live-originals"):
+                        if entry.name == ".repair":
                             continue
                         if entry.is_file():
                             if entry.is_symlink():

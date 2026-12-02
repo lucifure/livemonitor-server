@@ -430,6 +430,13 @@ def _finished_video_repair_worker(channel_name, video_id, title, proxy, output_d
                                   recording_path, initial_wait=300, retry_wait=600, max_tries=36):
     """Repair an incomplete live recording from its finished VOD, off the monitor thread."""
     try:
+        original_name = os.path.basename(recording_path)
+        stem, ext = os.path.splitext(original_name)
+        if stem.endswith("_joined"):
+            return
+        joined_path = os.path.join(output_dir, f"{stem}_joined{ext}")
+        if os.path.isfile(joined_path):
+            return
         time.sleep(initial_wait)
         try:
             recorded_seconds = _audio_length_seconds(recording_path)
@@ -492,29 +499,13 @@ def _finished_video_repair_worker(channel_name, video_id, title, proxy, output_d
                             if (repaired_seconds is not None
                                     and abs(stated_seconds - repaired_seconds) <= 20
                                     and repaired_seconds > recorded_seconds):
-                                originals_dir = os.path.join(output_dir, "live-originals")
-                                os.makedirs(originals_dir, exist_ok=True)
-                                original_name = os.path.basename(recording_path)
-                                backup_path = os.path.join(originals_dir, original_name)
-                                if os.path.exists(backup_path):
-                                    stem, ext = os.path.splitext(original_name)
-                                    suffix = 1
-                                    while os.path.exists(backup_path):
-                                        backup_path = os.path.join(originals_dir, f"{stem}.repair-{suffix}{ext}")
-                                        suffix += 1
-                                os.replace(recording_path, backup_path)
-                                try:
-                                    os.replace(repaired_path, recording_path)
-                                except Exception:
-                                    os.replace(backup_path, recording_path)
-                                    raise
-                                invalidator = GLOBALS.get("invalidate_media_cache")
-                                if invalidator:
-                                    try:
-                                        invalidator(original_name)
-                                    except Exception as error:
-                                        log(channel_name, f"repair: cache invalidation failed ({type(error).__name__})")
-                                log(channel_name, f"repair: replaced recording ({int(recorded_seconds)}s -> {int(repaired_seconds)}s)")
+                                destination = joined_path
+                                suffix = 1
+                                while os.path.exists(destination):
+                                    destination = os.path.join(output_dir, f"{stem}_joined_{suffix}{ext}")
+                                    suffix += 1
+                                os.replace(repaired_path, destination)
+                                log(channel_name, f"repair: saved {os.path.basename(destination)} ({int(repaired_seconds)} s vs original {int(recorded_seconds)} s)")
                                 return
                             if repaired_seconds is not None:
                                 reason = (f"length {int(repaired_seconds)}s differs from stated {int(stated_seconds)}s"
@@ -535,7 +526,7 @@ def _finished_video_repair_worker(channel_name, video_id, title, proxy, output_d
                             except OSError:
                                 pass
                             return
-                        log(channel_name, f"repair: download or replacement failed ({type(error).__name__})")
+                        log(channel_name, f"repair: download or save failed ({type(error).__name__})")
                         try:
                             if os.path.exists(repaired_path):
                                 os.remove(repaired_path)
