@@ -5,6 +5,7 @@ from datetime import datetime
 from http.cookiejar import MozillaCookieJar
 
 import api_server
+import youtube_upload
 from ytdlp_log_summary import summarize_ytdlp_log
 
 log_level = api_server.log_level
@@ -28,6 +29,8 @@ STOP_GRACE_SECONDS = 120
 STOP_TERM_SECONDS = 15
 STARTED_AT = int(time.time())
 GLOBALS = {}
+GLOBALS["youtube_upload"] = {"enabled": False, "privacy": "private"}
+GLOBALS["youtube_upload_state_file"] = ""
 BLOCKED_PAGE_CHECKS = {}
 FALLBACK_CHECK_AT = {}
 FALLBACK_NOT_LIVE_AT = {}
@@ -540,6 +543,11 @@ def _finished_video_repair_worker(channel_name, video_id, title, proxy, output_d
 
 
 def _start_finished_video_repair(channel_name, video_id, title, proxy, output_dir, quality, recording_path):
+    channel = next((c for c in GLOBALS.get("channels", []) if c.get("name") == channel_name), {})
+    if (GLOBALS.get("youtube_upload", {}).get("enabled") and channel.get("youtube_upload", True)
+            and recording_path and recording_path.lower().endswith((".mkv", ".mp4"))):
+        watch_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else channel.get("url", "")
+        youtube_upload.start_upload(channel_name, watch_url, recording_path)
     if not GLOBALS.get("repair_with_finished_video", True):
         return
     if not recording_path or not recording_path.lower().endswith(".mkv"):
@@ -1266,6 +1274,12 @@ def main():
     GLOBALS["poll_interval"] = int(config.get("poll_interval_seconds", 60))
     GLOBALS["min_free_gb"] = config.get("min_free_gb", 3)
     GLOBALS["repair_with_finished_video"] = config.get("repair_with_finished_video", True)
+    GLOBALS["youtube_upload"] = config.get("youtube_upload", {"enabled": False})
+    credentials_file = GLOBALS["youtube_upload"].get("credentials_file", "youtube_credentials.json")
+    if not os.path.isabs(credentials_file):
+        credentials_file = os.path.join(PROJECT_DIR, credentials_file)
+    GLOBALS["youtube_upload"]["credentials_file"] = credentials_file
+    GLOBALS["youtube_upload_state_file"] = os.path.join(PROJECT_DIR, "youtube_uploads.json")
     GLOBALS["cookies_file"] = config.get("cookies_file", "")
     cookies_path = GLOBALS["cookies_file"]
     if not cookies_path:
@@ -1277,6 +1291,8 @@ def main():
     GLOBALS["version"] = server_version()
     log("server", f"LiveMonitor server version {GLOBALS['version']}")
     channels = config.get("channels", [])
+    GLOBALS["channels"] = channels
+    youtube_upload.resume_uploads()
     if not channels:
         print("No channels configured in config.json.")
 

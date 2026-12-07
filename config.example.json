@@ -3,6 +3,11 @@
   "cookies_file": "",
   "output_dir": "/home/ubuntu/recordings",
   "repair_with_finished_video": true,
+  "youtube_upload": {
+    "enabled": false,
+    "privacy": "private",
+    "credentials_file": "youtube_credentials.json"
+  },
   "poll_interval_seconds": 60,
   "channels": [
     {

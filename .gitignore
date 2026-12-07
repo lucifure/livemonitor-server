@@ -1,4 +1,6 @@
 config.json
+youtube_credentials.json
+youtube_uploads.json
 cookies*.txt
 *.backup-*
 __pycache__/

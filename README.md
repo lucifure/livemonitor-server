@@ -14,6 +14,19 @@ python3 tools/join_recordings.py first.mkv second.mkv --out /path/to/joined.mkv
 
 Needs `ffmpeg`, `ffprobe`, `nice` and Python `numpy` (`sudo apt-get install -y python3-numpy`).
 
+## Uploading to YouTube
+
+Uploads are off by default. Each finished `.mkv` or `.mp4` recording can be uploaded as private or unlisted; repaired `_joined` files are not uploaded.
+
+1. Create a Google Cloud project and enable **YouTube Data API v3**.
+2. Create an OAuth client of type **Desktop app**.
+3. Set the OAuth consent screen to **In production**. Otherwise Google may expire the sign-in after 7 days; check Google's page for current rules.
+4. On the owner's phone, run `python3 tools/youtube_authorize.py` and follow its sign-in steps.
+5. Copy `youtube_credentials.json` to the project folder on the VM and run `chmod 600 youtube_credentials.json`.
+6. Set `youtube_upload.enabled` to `true` in `config.json`, and choose `private` or `unlisted` for `privacy`.
+
+Long videos may require the channel to be phone-verified. The first real upload could not be tested here.
+
 How it works: it takes a 10 second audio sample from the start of each later file and finds where it sits inside the previous file (normalised waveform correlation at 4 kHz). The match must have a correlation of at least 0.6 and beat the next-best candidate by at least 0.2, otherwise it prints `NOT JOINED: ...`, exits with code 2 and writes nothing. It keeps each file up to the point where the next one starts, so the opening of the first file is always kept.
 
 - If all files use the same video codec, picture size and audio codec, the join is a lossless stream copy into `.mkv` (takes seconds; the seam can be off by about one video frame).
