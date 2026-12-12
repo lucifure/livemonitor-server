@@ -19,6 +19,7 @@ _state_lock = threading.Lock()
 _active = set()
 BACKLOG_POLL_SECONDS = 300
 BACKLOG_RESET_DELAY = timedelta(minutes=10)
+BACKLOG_LIMIT_RETRY = timedelta(hours=3)
 
 
 def _log(channel, message):
@@ -199,12 +200,16 @@ def _error_reason(response):
 
 def _api_error(response):
     reason = _error_reason(response)
-    if response.status_code == 403 and any(word in reason.lower() for word in
-                                            ("quota", "uploadlimit", "upload limit")):
+    if response.status_code in (400, 403) and _is_quota_reason(reason):
         raise _QuotaExceeded(reason)
     if response.status_code >= 500:
         raise requests.HTTPError("server error", response=response)
     raise _UploadFailure(reason)
+
+
+def _is_quota_reason(reason):
+    reason = reason.lower()
+    return any(word in reason for word in ("quota", "uploadlimit", "upload limit"))
 
 
 def _metadata(path, video_url, privacy, include_paid=True, channel="upload"):
@@ -270,6 +275,8 @@ def _upload(path, video_url, privacy, credentials, entry, channel="upload"):
                                           else "snippet,status"}), json=_metadata(path, video_url, privacy,
                                           include_paid, channel), headers={**headers, "Authorization": "Bearer " + token})
             if response.status_code == 400 and include_paid:
+                if _is_quota_reason(_error_reason(response)):
+                    _api_error(response)
                 continue
             if response.status_code >= 500:
                 raise requests.HTTPError("server error", response=response)
@@ -558,9 +565,14 @@ def _backlog_loop(now_fn=None, sleep_fn=None, worker=None):
 
         if result == "quota":
             _set_entry(name, {"status": "pending"})
-            data["count"] = per_day
             _write_backlog(data, path)
-            _log("upload", "backlog: quota used up, waiting for the next day")
+            retry_at = _today(now_fn, zone) + BACKLOG_LIMIT_RETRY
+            _log("upload", "backlog: upload limit or quota reached, retrying in 3 hours")
+            while True:
+                remaining = (retry_at - _today(now_fn, zone)).total_seconds()
+                if remaining <= 0:
+                    break
+                sleep_fn(min(BACKLOG_POLL_SECONDS, remaining))
             continue
         if result == "expired":
             _set_entry(name, {"status": "pending"})

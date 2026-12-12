@@ -138,27 +138,43 @@ def test_count_is_persisted_and_resumed_on_same_day(backlog_env):
     assert saved["day"] == "2026-12-12"
 
 
-class StopAfterQuota(Exception):
-    pass
-
-
-def test_quota_leaves_item_pending_and_sets_daily_cap(backlog_env):
+def test_quota_keeps_item_pending_waits_three_hours_retries_and_continues(backlog_env, monkeypatch):
     recordings, queue, state = backlog_env
-    (recordings / "clip.mkv").write_bytes(b"x")
-    add_items(queue, ["clip.mkv"])
+    names = ["clip.mkv", "next.mkv"]
+    for name in names:
+        (recordings / name).write_bytes(b"x")
+    add_items(queue, names)
     zone = PACIFIC
-    now = datetime(2026, 12, 12, 12, tzinfo=zone)
+    now = [datetime(2026, 12, 12, 12, tzinfo=zone)]
+    sleeps = []
+    attempts = []
+    results = iter(("quota", None, None))
+    logs = []
+    monkeypatch.setattr(upload, "_log", lambda _, line: logs.append(line))
 
-    def stop_sleep(_):
-        raise StopAfterQuota
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += timedelta(seconds=seconds)
 
-    with pytest.raises(StopAfterQuota):
-        upload._backlog_loop(now_fn=lambda: now, sleep_fn=stop_sleep,
-                             worker=lambda *_: "quota")
+    def worker(channel, video_url, path):
+        name = os.path.basename(path)
+        attempts.append((name, now[0]))
+        result = next(results)
+        current = json.loads(state.read_text()) if state.exists() else {}
+        current[name] = {"status": "failed" if result == "quota" else "done"}
+        state.write_text(json.dumps(current))
+        return result
+
+    upload._backlog_loop(now_fn=lambda: now[0], sleep_fn=sleep, worker=worker)
     saved = json.loads(queue.read_text())
-    assert saved["items"][0]["status"] == "pending"
-    assert saved["count"] == 4
-    assert json.loads(state.read_text())["clip.mkv"]["status"] == "pending"
+    assert [name for name, _ in attempts] == ["clip.mkv", "clip.mkv", "next.mkv"]
+    assert attempts[1][1] - attempts[0][1] == upload.BACKLOG_LIMIT_RETRY
+    assert sleeps and set(sleeps) == {upload.BACKLOG_POLL_SECONDS}
+    assert sum(sleeps) == upload.BACKLOG_LIMIT_RETRY.total_seconds()
+    assert [item["status"] for item in saved["items"]] == ["done", "done"]
+    assert saved["count"] == 2
+    assert json.loads(state.read_text())["clip.mkv"]["status"] == "done"
+    assert "backlog: upload limit or quota reached, retrying in 3 hours" in logs
 
 
 def test_expired_pauses_until_restart_and_keeps_item_pending(backlog_env, monkeypatch):
@@ -259,10 +275,15 @@ def test_missing_file_is_marked_and_thread_finishes_after_last_item(backlog_env,
 ])
 def test_worker_returns_result_code_without_changing_call_pattern(
         backlog_env, monkeypatch, exception, expected):
-    recordings, _, _ = backlog_env
+    recordings, _, state = backlog_env
     path = recordings / "clip.mkv"
     path.write_bytes(b"x")
+    logs = []
+    monkeypatch.setattr(upload, "_log", lambda _, line: logs.append(line))
     monkeypatch.setattr(upload, "_credentials", lambda: {})
     monkeypatch.setattr(upload, "_upload", lambda *args: (_ for _ in ()).throw(exception))
     assert upload._worker("channel", "", str(path)) == expected
+    assert json.loads(state.read_text())["clip.mkv"]["status"] == "failed"
+    if expected == "quota":
+        assert "upload: failed (quota)" in logs
 

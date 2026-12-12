@@ -207,6 +207,35 @@ def test_quota_stops(setup_upload):
         upload._api_error(Response(403, {"error": {"errors": [{"reason": "quotaExceeded"}]}}))
 
 
+@pytest.mark.parametrize("status", [400, 403])
+def test_upload_limit_reason_is_quota_for_400_and_403(status):
+    response = Response(status, {"error": {"errors": [{"reason": "uploadLimitExceeded"}]}})
+    with pytest.raises(upload._QuotaExceeded, match="uploadLimitExceeded"):
+        upload._api_error(response)
+
+
+def test_non_quota_400_remains_upload_failure():
+    response = Response(400, {"error": {"errors": [{"reason": "invalidParameter"}]}})
+    with pytest.raises(upload._UploadFailure, match="invalidParameter"):
+        upload._api_error(response)
+
+
+def test_resumable_session_start_classifies_400_upload_limit_as_quota(setup_upload, monkeypatch):
+    path = setup_upload[0] / "quota.mkv"
+    path.write_bytes(b"content")
+    monkeypatch.setattr(upload, "_refresh", lambda _: "ACCESS")
+    calls = []
+
+    def request(method, *args, **kwargs):
+        calls.append(method)
+        return Response(400, {"error": {"errors": [{"reason": "uploadLimitExceeded"}]}})
+
+    monkeypatch.setattr(upload, "_request", request)
+    with pytest.raises(upload._QuotaExceeded):
+        upload._upload(str(path), "", "private", {}, {})
+    assert calls == ["post"]
+
+
 def test_disabled_and_channel_opt_out_do_not_start_upload(monkeypatch):
     calls = []
     monkeypatch.setattr(upload, "start_upload", lambda *a: calls.append(a))
