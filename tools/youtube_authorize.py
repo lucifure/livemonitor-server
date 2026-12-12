@@ -6,7 +6,9 @@ import json
 import os
 import secrets
 import socket
+import time
 import urllib.parse
+import webbrowser
 
 import requests
 
@@ -22,7 +24,7 @@ class Callback(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         if query.get("state", [None])[0] == self.expected_state:
-            self.code = query.get("code", [None])[0]
+            Callback.code = query.get("code", [None])[0]
         body = b"You can close this page and return to LiveMonitor setup."
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -39,15 +41,19 @@ def main():
     client_secret = getpass.getpass("Google OAuth client secret (hidden): ")
     state = secrets.token_urlsafe(24)
     server = http.server.HTTPServer(("127.0.0.1", 0), Callback)
-    server.timeout = 180
+    server.timeout = 5
     Callback.expected_state = state
     port = server.server_port
     redirect = f"http://127.0.0.1:{port}"
     params = {"client_id": client_id, "redirect_uri": redirect, "response_type": "code",
               "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state}
-    print("Open this Google sign-in URL in a browser:\n" + AUTH + "?" + urllib.parse.urlencode(params))
+    auth_url = AUTH + "?" + urllib.parse.urlencode(params)
+    print("Open this Google sign-in URL in a browser:")
+    webbrowser.open(auth_url)
     print("Waiting up to 3 minutes for the sign-in redirect...")
-    server.handle_request()
+    deadline = time.monotonic() + 180
+    while not Callback.code and time.monotonic() < deadline:
+        server.handle_request()
     code = Callback.code
     if not code:
         pasted = input("No redirect arrived. Paste the full address-bar URL here: ").strip()
