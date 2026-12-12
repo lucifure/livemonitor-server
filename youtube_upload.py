@@ -4,8 +4,9 @@ import os
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
@@ -16,6 +17,8 @@ TIMEOUT = 120
 _lock = threading.Lock()
 _state_lock = threading.Lock()
 _active = set()
+BACKLOG_POLL_SECONDS = 300
+BACKLOG_RESET_DELAY = timedelta(minutes=10)
 
 
 def _log(channel, message):
@@ -353,26 +356,27 @@ def _worker(channel, video_url, path, state_name=None, resume_entry=None):
                 except _ExpiredSignIn:
                     _log(channel, "upload: Google sign-in expired - run tools/youtube_authorize.py again")
                     _set_entry(name, {"status": "failed"})
-                    return
+                    return "expired"
                 except _QuotaExceeded as error:
                     _log(channel, f"upload: failed ({str(error)[:120]})")
                     _set_entry(name, {"status": "failed"})
-                    return
+                    return "quota"
                 except (requests.RequestException, OSError) as error:
                     if attempt == 5:
                         _log(channel, f"upload: failed ({type(error).__name__})")
                         _set_entry(name, {"status": "failed"})
-                        return
+                        return "failed"
                     _log(channel, f"upload: retry {attempt + 1}/6 after network error")
                     time.sleep(600)
                     entry = _read_state().get(name, {})
                 except _UploadFailure as error:
                     _log(channel, f"upload: failed ({str(error)[:120]})")
                     _set_entry(name, {"status": "failed"})
-                    return
+                    return "failed"
         except Exception as error:
             _log(channel, f"upload: failed ({type(error).__name__})")
             _set_entry(name, {"status": "failed"})
+            return "failed"
         finally:
             _active.discard(name)
 
@@ -407,3 +411,178 @@ def resume_uploads():
                 video_url = entry.get("video_url") or ""
                 threading.Thread(target=_worker,
                                  args=(channel, video_url, path, name, entry), daemon=True).start()
+
+
+def _backlog_config():
+    import livemonitor_server
+    return livemonitor_server.GLOBALS.get("youtube_backlog", {})
+
+
+def _backlog_path():
+    import livemonitor_server
+    config = _backlog_config()
+    path = config.get("file", "youtube_backlog.json")
+    if not os.path.isabs(path):
+        path = os.path.join(livemonitor_server.PROJECT_DIR, path)
+    return path
+
+
+def _read_backlog(path=None):
+    try:
+        with open(path or _backlog_path(), encoding="utf-8") as stream:
+            data = json.load(stream)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"day": "", "count": 0, "items": []}
+
+
+def _write_backlog(data, path=None):
+    path = path or _backlog_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def _pacific_zone():
+    try:
+        return ZoneInfo("America/Los_Angeles")
+    except ZoneInfoNotFoundError:
+        _log("upload", "backlog: Pacific timezone data unavailable; using fixed UTC-8")
+        return timezone(timedelta(hours=-8), name="UTC-08")
+
+
+def _today(now_fn, zone):
+    current = now_fn()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=zone)
+    else:
+        current = current.astimezone(zone)
+    return current
+
+
+def _channel_busy():
+    import livemonitor_server
+    with livemonitor_server.STATE_LOCK:
+        return any(state.get("status") in ("recording", "finalizing")
+                   for state in livemonitor_server.STATE.values())
+
+
+def _pending_items(data):
+    return [item for item in data["items"]
+            if isinstance(item, dict) and item.get("status", "pending") == "pending"]
+
+
+def _backlog_loop(now_fn=None, sleep_fn=None, worker=None):
+    """Process queued uploads synchronously; clock and sleep are injectable for tests."""
+    zone = _pacific_zone()
+    now_fn = now_fn or (lambda: datetime.now(zone))
+    sleep_fn = sleep_fn or time.sleep
+    worker = worker or _worker
+    config = _backlog_config()
+    per_day = max(1, int(config.get("per_day", 4)))
+    path = _backlog_path()
+    data = _read_backlog(path)
+    uploaded = sum(item.get("status") == "done" for item in data["items"] if isinstance(item, dict))
+    failed = sum(item.get("status") == "failed" for item in data["items"] if isinstance(item, dict))
+    missing = sum(item.get("status") == "missing" for item in data["items"] if isinstance(item, dict))
+
+    if not data.get("day"):
+        data["day"] = _today(now_fn, zone).date().isoformat()
+        data["count"] = int(data.get("count", 0) or 0)
+        _write_backlog(data, path)
+
+    while True:
+        now = _today(now_fn, zone)
+        current_day = now.date().isoformat()
+        if data.get("day") != current_day:
+            reset_at = datetime.combine(now.date(), datetime_time.min, tzinfo=zone) + BACKLOG_RESET_DELAY
+            if now < reset_at:
+                sleep_fn(min(BACKLOG_POLL_SECONDS, max(1, (reset_at - now).total_seconds())))
+                continue
+            data["day"] = current_day
+            data["count"] = 0
+            _write_backlog(data, path)
+
+        pending = _pending_items(data)
+        if not pending:
+            _log("upload", f"backlog: complete ({uploaded} uploaded, {failed} failed, {missing} missing)")
+            return
+
+        if int(data.get("count", 0)) >= per_day:
+            next_day = now.date() + timedelta(days=1)
+            reset_at = datetime.combine(next_day, datetime_time.min, tzinfo=zone) + BACKLOG_RESET_DELAY
+            sleep_fn(min(BACKLOG_POLL_SECONDS, max(1, (reset_at - now).total_seconds())))
+            continue
+
+        item = pending[0]
+        name = item.get("file", "")
+        upload_state = _read_state()
+        if upload_state.get(name, {}).get("status") == "done":
+            item["status"] = "done"
+            uploaded += 1
+            _write_backlog(data, path)
+            continue
+
+        with _state_lock:
+            active = name in _active
+        if active or _channel_busy():
+            sleep_fn(BACKLOG_POLL_SECONDS)
+            continue
+
+        import livemonitor_server
+        full_path = os.path.join(livemonitor_server.GLOBALS.get("output_dir", ""), name)
+        if not name or os.path.basename(name) != name or not os.path.isfile(full_path):
+            item["status"] = "missing"
+            missing += 1
+            _write_backlog(data, path)
+            continue
+
+        channel = item.get("channel") or "upload"
+        video_url = item.get("video_url") or ""
+        with _state_lock:
+            _active.add(name)
+        _set_entry(name, {"status": "uploading", "channel": channel, "video_url": video_url})
+        _log("upload", f"backlog: starting {name} ({int(data.get('count', 0)) + 1}/{per_day} today)")
+        try:
+            result = worker(channel, video_url, full_path)
+        finally:
+            with _state_lock:
+                _active.discard(name)
+
+        if result == "quota":
+            _set_entry(name, {"status": "pending"})
+            data["count"] = per_day
+            _write_backlog(data, path)
+            _log("upload", "backlog: quota used up, waiting for the next day")
+            continue
+        if result == "expired":
+            _set_entry(name, {"status": "pending"})
+            _write_backlog(data, path)
+            _log("upload", "backlog: Google sign-in expired; paused until restart")
+            return
+
+        item["status"] = "failed" if result == "failed" else "done"
+        if item["status"] == "failed":
+            failed += 1
+        else:
+            uploaded += 1
+        data["count"] = int(data.get("count", 0)) + 1
+        _write_backlog(data, path)
+
+
+def start_backlog():
+    config = _backlog_config()
+    if not config.get("enabled", False):
+        return False
+    if not _pending_items(_read_backlog()):
+        _log("upload", "backlog: nothing to do")
+        return False
+    threading.Thread(target=_backlog_loop, name="youtube-backlog", daemon=True).start()
+    return True

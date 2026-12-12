@@ -8,6 +8,11 @@
     "privacy": "private",
     "credentials_file": "youtube_credentials.json"
   },
+  "youtube_backlog": {
+    "enabled": false,
+    "per_day": 4,
+    "file": "youtube_backlog.json"
+  },
   "poll_interval_seconds": 60,
   "channels": [
     {

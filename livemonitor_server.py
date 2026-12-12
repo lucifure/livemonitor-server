@@ -59,6 +59,16 @@ def load_config():
         return json.load(f)
 
 
+def youtube_backlog_config(config):
+    settings = {"enabled": False, "per_day": 4, "file": "youtube_backlog.json"}
+    settings.update(config.get("youtube_backlog") or {})
+    path = settings.get("file", "youtube_backlog.json")
+    if not os.path.isabs(path):
+        path = os.path.join(PROJECT_DIR, path)
+    settings["file"] = path
+    return settings
+
+
 def save_channels_to_config(channels_list):
     with CONFIG_LOCK:
         cfg = load_config()
@@ -1279,6 +1289,7 @@ def main():
     GLOBALS["min_free_gb"] = config.get("min_free_gb", 3)
     GLOBALS["repair_with_finished_video"] = config.get("repair_with_finished_video", True)
     GLOBALS["youtube_upload"] = config.get("youtube_upload", {"enabled": False})
+    GLOBALS["youtube_backlog"] = youtube_backlog_config(config)
     credentials_file = GLOBALS["youtube_upload"].get("credentials_file", "youtube_credentials.json")
     if not os.path.isabs(credentials_file):
         credentials_file = os.path.join(PROJECT_DIR, credentials_file)
@@ -1297,6 +1308,7 @@ def main():
     channels = config.get("channels", [])
     GLOBALS["channels"] = channels
     youtube_upload.resume_uploads()
+    youtube_upload.start_backlog()
     if not channels:
         print("No channels configured in config.json.")
 
