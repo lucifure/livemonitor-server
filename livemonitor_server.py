@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, re, shutil, signal, subprocess, threading, time
+import json, os, re, shutil, signal, subprocess, sys, threading, time
 from collections import deque
 from datetime import datetime
 from http.cookiejar import MozillaCookieJar
@@ -7,6 +7,10 @@ from http.cookiejar import MozillaCookieJar
 import api_server
 import youtube_upload
 from ytdlp_log_summary import summarize_ytdlp_log
+
+# Upload helpers import this name; point it at the running script module.
+if __name__ == "__main__":
+    sys.modules["livemonitor_server"] = sys.modules[__name__]
 
 log_level = api_server.log_level
 
