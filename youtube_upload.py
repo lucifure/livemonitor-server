@@ -1,9 +1,11 @@
 """Optional, restartable YouTube Data API resumable uploads."""
 import json
 import os
+import re
 import threading
 import time
-from urllib.parse import urlencode
+from datetime import datetime
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
@@ -58,15 +60,84 @@ def _write_state(state):
 def _set_entry(name, entry):
     with _state_lock:
         state = _read_state()
-        state[name] = entry
+        previous = state.get(name, {})
+        if not isinstance(previous, dict):
+            previous = {}
+        metadata = {key: previous[key] for key in ("channel", "video_url") if key in previous}
+        metadata.update(entry)
+        state[name] = metadata
         _write_state(state)
 
 
+_RECORDING_SUFFIX = re.compile(r"_(\d{8})_(\d{2}-\d{2}-\d{2})$")
+_LIVE_TIMESTAMP = re.compile(r"\s+\d{4}-\d{2}(?:-\d{2}(?: \d{2}(?:_\d{2})?)?)?$")
+
+
+def _recording_details(filename):
+    name = os.path.splitext(os.path.basename(os.fspath(filename)))[0]
+    match = _RECORDING_SUFFIX.search(name)
+    if match:
+        try:
+            recorded_date = datetime.strptime(match.group(1), "%d%m%Y").date()
+            start = datetime.strptime(match.group(1) + "_" + match.group(2), "%d%m%Y_%H-%M-%S")
+        except ValueError:
+            pass
+        else:
+            title = _LIVE_TIMESTAMP.sub("", name[:match.start()]).strip()
+            return title.replace("<", "").replace(">", ""), recorded_date, start
+    return name.replace("<", "").replace(">", ""), None, None
+
+
+def _shorten(value, limit):
+    if len(value) <= limit:
+        return value
+    if limit <= 1:
+        return value[:limit]
+    tail = min(20, max(1, limit // 4))
+    head = limit - tail - 1
+    head_text = value[:head]
+    if " " in head_text:
+        head_text = head_text.rsplit(" ", 1)[0]
+    return head_text.rstrip() + "…" + value[-tail:]
+
+
 def build_title(filename):
-    title = os.path.splitext(os.path.basename(filename))[0].replace("<", "_").replace(">", "_")
-    if len(title) > 100:
-        title = title[:79] + "…" + title[-20:]
-    return title
+    stream_title, recorded_date, _ = _recording_details(filename)
+    if recorded_date is None:
+        return _shorten(stream_title, 100)
+    date_suffix = " — " + recorded_date.isoformat()
+    return _shorten(stream_title, 100 - len(date_suffix)) + date_suffix
+
+
+def build_description(channel, video_url, path):
+    stream_title, _, start = _recording_details(path)
+    lines = [stream_title] if stream_title else []
+    channel = (channel or "").replace("<", "").replace(">", "").strip()
+    if channel and channel.lower() != "upload":
+        lines.append("Channel: " + channel)
+    if start is not None:
+        try:
+            start = start.astimezone()
+            end = datetime.fromtimestamp(os.path.getmtime(path)).astimezone()
+            duration = int((end - start).total_seconds() // 60)
+            if duration >= 0:
+                hours, minutes = divmod(duration, 60)
+                lines.append("Recorded: %s to %s (about %dh %dm)" % (
+                    start.strftime("%Y-%m-%d %H:%M:%S %Z"),
+                    end.strftime("%Y-%m-%d %H:%M:%S %Z"), hours, minutes))
+        except (OSError, OverflowError, ValueError):
+            pass
+    video_url = (video_url or "").replace("<", "").replace(">", "").strip()
+    if video_url:
+        lines.append("Original stream: " + video_url)
+        video_id = parse_qs(urlparse(video_url).query).get("v", [""])[0]
+        if video_id:
+            lines.append("Video ID: " + video_id.replace("<", "").replace(">", ""))
+    filename = os.path.basename(os.fspath(path)).replace("<", "").replace(">", "")
+    if filename:
+        lines.append("File: " + filename)
+    lines.append("Recorded by LiveMonitor.")
+    return "\n".join(lines)[:4999]
 
 
 def _privacy(config, channel):
@@ -133,10 +204,10 @@ def _api_error(response):
     raise _UploadFailure(reason)
 
 
-def _metadata(path, video_url, privacy, include_paid=True):
+def _metadata(path, video_url, privacy, include_paid=True, channel="upload"):
     name = os.path.basename(path)
-    description = f"Server recording of {video_url}" if video_url else name
-    metadata = {"snippet": {"title": build_title(name), "description": description},
+    metadata = {"snippet": {"title": build_title(name),
+                            "description": build_description(channel, video_url, path)},
                 "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False}}
     if include_paid:
         metadata["paidProductPlacementDetails"] = {"hasPaidProductPlacement": False}
@@ -148,7 +219,7 @@ def _request(method, *args, **kwargs):
     return getattr(requests, method)(*args, **kwargs)
 
 
-def _upload(path, video_url, privacy, credentials, entry):
+def _upload(path, video_url, privacy, credentials, entry, channel="upload"):
     total = os.path.getsize(path)
     ext = os.path.splitext(path)[1].lower()
     mime = {".mkv": "video/x-matroska", ".mp4": "video/mp4"}.get(ext, "application/octet-stream")
@@ -188,13 +259,13 @@ def _upload(path, video_url, privacy, credentials, entry):
             response = _request("post", UPLOAD_URL + "?" + urlencode({"uploadType": "resumable", "part":
                                       "snippet,status,paidProductPlacementDetails" if include_paid
                                       else "snippet,status"}), json=_metadata(path, video_url, privacy,
-                                      include_paid), headers=headers)
+                                      include_paid, channel), headers=headers)
             if response.status_code == 401:
                 token = _refresh(credentials)
                 response = _request("post", UPLOAD_URL + "?" + urlencode({"uploadType": "resumable", "part":
                                           "snippet,status,paidProductPlacementDetails" if include_paid
                                           else "snippet,status"}), json=_metadata(path, video_url, privacy,
-                                          include_paid), headers={**headers, "Authorization": "Bearer " + token})
+                                          include_paid, channel), headers={**headers, "Authorization": "Bearer " + token})
             if response.status_code == 400 and include_paid:
                 continue
             if response.status_code >= 500:
@@ -273,7 +344,7 @@ def _worker(channel, video_url, path, state_name=None, resume_entry=None):
             entry = resume_entry or {}
             for attempt in range(6):
                 try:
-                    video_id, session = _upload(path, video_url, privacy, credentials, entry)
+                    video_id, session = _upload(path, video_url, privacy, credentials, entry, channel)
                     if not video_id:
                         raise _UploadFailure("missing video id")
                     _set_entry(name, {"status": "done", "video_id": video_id})
@@ -318,7 +389,7 @@ def start_upload(channel, video_url, path):
         if state.get(name, {}).get("status") == "done" or name in _active:
             return False
         _active.add(name)
-    _set_entry(name, {"status": "uploading"})
+    _set_entry(name, {"status": "uploading", "channel": channel, "video_url": video_url})
     _log(channel, "upload: scheduled")
     threading.Thread(target=_worker, args=(channel, video_url, path), daemon=True).start()
     return True
@@ -332,4 +403,7 @@ def resume_uploads():
             if os.path.isfile(path):
                 _active.add(name)
                 _log("upload", f"upload: resuming {name}")
-                threading.Thread(target=_worker, args=("upload", "", path, name, entry), daemon=True).start()
+                channel = entry.get("channel") or "upload"
+                video_url = entry.get("video_url") or ""
+                threading.Thread(target=_worker,
+                                 args=(channel, video_url, path, name, entry), daemon=True).start()

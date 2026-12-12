@@ -1,4 +1,6 @@
 import json
+import os
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -33,11 +35,82 @@ def setup_upload(tmp_path, monkeypatch):
     return tmp_path, state
 
 
-def test_title_rules():
-    assert upload.build_title("hello.mp4") == "hello"
-    assert upload.build_title("<clip>.mkv") == "_clip_"
-    title = upload.build_title("a" * 90 + "20261207_123456.mp4")
-    assert len(title) == 100 and title[79] == "…" and title.endswith("20261207_123456")
+TITLE_CASES = [
+    ("TikTok Religious Debates! Come Talk! 2026-12-12 00_12_12122026_00-12-30.mkv",
+     "TikTok Religious Debates! Come Talk! — 2026-12-12"),
+    ("Fatty Panel vs Andrew Wilson_ Something about Mamdani being the Democrat Jesus___ "
+     "(12_03_26) 2026-12_03122026_21-50-50.mkv",
+     "Fatty Panel vs Andrew Wilson_ Something about Mamdani being the… Jesus___ "
+     "(12_03_26) — 2026-12-03"),
+    ("CONVO - Rav Arora vs Andrew Wilson Are Christians Demon Worshippers_ (12_09_26) "
+     "2026-12-10 02_20_10122026_02-20-32.mkv",
+     "CONVO - Rav Arora vs Andrew Wilson Are Christians Demon Worshippers_ "
+     "(12_09_26) — 2026-12-10"),
+    ("TikTok Religious Debates! Come Talk! RECOVERED (sAh2DTqDB_8).mkv",
+     "TikTok Religious Debates! Come Talk! RECOVERED (sAh2DTqDB_8)"),
+    ("A" * 110 + "_12122026_00-12-30.mkv",
+     "A" * 66 + "…" + "A" * 20 + " — 2026-12-12"),
+]
+
+
+@pytest.mark.parametrize(("filename", "expected"), TITLE_CASES)
+def test_build_title(filename, expected):
+    assert upload.build_title(filename) == expected
+    assert len(upload.build_title(filename)) <= 100
+    assert "<" not in upload.build_title(filename) and ">" not in upload.build_title(filename)
+
+
+DESCRIPTION_CASES = [
+    (TITLE_CASES[0][0], "TikTok Religious Debates! Come Talk!"),
+    (TITLE_CASES[1][0], "Fatty Panel vs Andrew Wilson_ Something about Mamdani being the "
+     "Democrat Jesus___ (12_03_26)"),
+    (TITLE_CASES[2][0], "CONVO - Rav Arora vs Andrew Wilson Are Christians Demon "
+     "Worshippers_ (12_09_26)"),
+    (TITLE_CASES[3][0], "TikTok Religious Debates! Come Talk! RECOVERED (sAh2DTqDB_8)"),
+    (TITLE_CASES[4][0], "A" * 110),
+]
+
+
+@pytest.mark.parametrize(("filename", "stream_title"), DESCRIPTION_CASES)
+def test_build_description(filename, stream_title, tmp_path):
+    path = tmp_path / filename
+    path.touch()
+    details = upload._recording_details(filename)
+    start = details[2]
+    if start is not None:
+        os.utime(path, (start.timestamp() + 5020, start.timestamp() + 5020))
+    description = upload.build_description(
+        "the_crucible", "https://www.youtube.com/watch?v=video123&list=playlist", str(path))
+    metadata = upload._metadata(str(path), "https://www.youtube.com/watch?v=video123&list=playlist",
+                                "private", channel="the_crucible")
+    assert metadata["snippet"]["description"] == description
+    lines = description.splitlines()
+    assert lines[0] == stream_title
+    assert "Channel: the_crucible" in lines
+    assert "Original stream: https://www.youtube.com/watch?v=video123&list=playlist" in lines
+    assert "Video ID: video123" in lines
+    assert "File: " + filename in lines
+    assert lines[-1] == "Recorded by LiveMonitor."
+    assert len(description) < 5000
+    assert "<" not in description and ">" not in description
+    if start is None:
+        assert not any(line.startswith("Recorded:") for line in lines)
+    else:
+        local_start = start.astimezone()
+        local_end = datetime.fromtimestamp(start.timestamp() + 5020).astimezone()
+        expected = "Recorded: %s to %s (about 1h 23m)" % (
+            local_start.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            local_end.strftime("%Y-%m-%d %H:%M:%S %Z"))
+        assert expected in lines
+
+
+def test_build_description_omits_unknown_channel_and_stream(tmp_path):
+    path = tmp_path / "TikTok Religious Debates! Come Talk! RECOVERED (sAh2DTqDB_8).mkv"
+    path.touch()
+    description = upload.build_description("upload", "", str(path))
+    assert "Channel:" not in description
+    assert "Original stream:" not in description
+    assert "Video ID:" not in description
 
 
 @pytest.mark.parametrize("value", ["public", "bad", None])
@@ -157,12 +230,32 @@ def test_startup_resumes_uploading_entry(setup_upload, monkeypatch):
     tmp, state = setup_upload
     path = tmp / "clip.mp4"
     path.write_bytes(b"x")
-    state.write_text(json.dumps({"clip.mp4": {"status": "uploading", "session_url": "SECRET-URL"}}))
+    state.write_text(json.dumps({"clip.mp4": {"status": "uploading", "session_url": "SECRET-URL",
+                                               "channel": "old_channel",
+                                               "video_url": "https://youtube.com/watch?v=old"}}))
     started = []
     monkeypatch.setattr(upload.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: started.append(kw)))
     upload.resume_uploads()
     assert len(started) == 1
+    assert started[0]["args"][:2] == ("old_channel", "https://youtube.com/watch?v=old")
     assert started[0]["args"][-1]["session_url"] == "SECRET-URL"
+    upload._set_entry("clip.mp4", {"status": "done"})
+    saved = json.loads(state.read_text())["clip.mp4"]
+    assert saved["status"] == "done"
+    assert saved["channel"] == "old_channel"
+    assert saved["video_url"] == "https://youtube.com/watch?v=old"
+
+
+def test_startup_resume_defaults_metadata_for_existing_entries(setup_upload, monkeypatch):
+    tmp, state = setup_upload
+    path = tmp / "clip.mp4"
+    path.write_bytes(b"x")
+    state.write_text(json.dumps({"clip.mp4": {"status": "uploading"}}))
+    started = []
+    monkeypatch.setattr(upload.threading, "Thread", lambda **kw:
+                        SimpleNamespace(start=lambda: started.append(kw)))
+    upload.resume_uploads()
+    assert started[0]["args"][:2] == ("upload", "")
 
 
 def test_log_line_has_no_credentials_or_session_url(setup_upload, monkeypatch):
