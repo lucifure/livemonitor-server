@@ -8,7 +8,6 @@ import secrets
 import socket
 import time
 import urllib.parse
-import webbrowser
 
 import requests
 
@@ -49,7 +48,7 @@ def main():
               "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state}
     auth_url = AUTH + "?" + urllib.parse.urlencode(params)
     print("Open this Google sign-in URL in a browser:")
-    webbrowser.open(auth_url)
+    print(auth_url)
     print("Waiting up to 3 minutes for the sign-in redirect...")
     deadline = time.monotonic() + 180
     while not Callback.code and time.monotonic() < deadline:
