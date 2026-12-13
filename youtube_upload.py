@@ -82,6 +82,18 @@ def _set_entry(name, entry):
         _write_state(state)
 
 
+def _update_entry(name, fields):
+    """Update fields while retaining all existing entry data."""
+    with _state_lock:
+        state = _read_state()
+        previous = state.get(name, {})
+        if not isinstance(previous, dict):
+            previous = {}
+        previous.update(fields)
+        state[name] = previous
+        _write_state(state)
+
+
 _RECORDING_SUFFIX = re.compile(r"_(\d{8})_(\d{2}-\d{2}-\d{2})$")
 _LIVE_TIMESTAMP = re.compile(r"\s+\d{4}-\d{2}(?:-\d{2}(?: \d{2}(?:_\d{2})?)?)?$")
 
@@ -455,7 +467,9 @@ def _retry_loop(now_fn=None, sleep_fn=None, worker=None):
                     _active.discard(name)
 
             if result is None:
-                _set_entry(name, {"status": "done"})
+                current = _read_state().get(name, {})
+                if not isinstance(current, dict) or current.get("status") != "done":
+                    _update_entry(name, {"status": "done"})
             elif result == "quota":
                 _set_entry(name, {"status": "retry",
                                   "retry_at": now_fn() + UPLOAD_RETRY_SECONDS})

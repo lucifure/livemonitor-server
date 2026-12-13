@@ -52,7 +52,29 @@ def test_retry_waits_until_due_and_marks_success_done(tmp_path, monkeypatch):
     except StopLoop:
         pass
     assert attempts == [("old", "watch", "clip.mkv", 400)]
-    assert json.loads(state.read_text())["clip.mkv"]["status"] == "done"
+    saved = json.loads(state.read_text())["clip.mkv"]
+    assert saved["status"] == "done"
+    assert saved["channel"] == "old" and saved["video_url"] == "watch"
+
+
+def test_retry_success_preserves_worker_video_id_and_existing_metadata(tmp_path, monkeypatch):
+    output, state, _ = retry_env(tmp_path, monkeypatch)
+    (output / "clip.mkv").write_bytes(b"video")
+    state.write_text(json.dumps({"clip.mkv": {"status": "retry", "retry_at": 10,
+                                                  "channel": "saved-channel",
+                                                  "video_url": "saved-video-url"}}))
+
+    def worker(_channel, _video_url, path):
+        upload._set_entry(os.path.basename(path), {"status": "done", "video_id": "VID123"})
+        return None
+
+    try:
+        upload._retry_loop(now_fn=lambda: 10, sleep_fn=finish_after_one_cycle, worker=worker)
+    except StopLoop:
+        pass
+    saved = json.loads(state.read_text())["clip.mkv"]
+    assert saved == {"status": "done", "video_id": "VID123",
+                     "channel": "saved-channel", "video_url": "saved-video-url"}
 
 
 def test_retry_quota_reschedules_three_hours_and_persists(tmp_path, monkeypatch):
