@@ -283,7 +283,35 @@ def test_worker_returns_result_code_without_changing_call_pattern(
     monkeypatch.setattr(upload, "_credentials", lambda: {})
     monkeypatch.setattr(upload, "_upload", lambda *args: (_ for _ in ()).throw(exception))
     assert upload._worker("channel", "", str(path)) == expected
-    assert json.loads(state.read_text())["clip.mkv"]["status"] == "failed"
+    saved = json.loads(state.read_text())["clip.mkv"]
+    assert saved["status"] == ("retry" if expected == "quota" else "failed")
     if expected == "quota":
         assert "upload: failed (quota)" in logs
+
+
+def test_backlog_worker_quota_still_uses_backlog_status(backlog_env, monkeypatch):
+    recordings, _, state = backlog_env
+    path = recordings / "clip.mkv"
+    path.write_bytes(b"x")
+    monkeypatch.setattr(upload, "_credentials", lambda: {})
+    monkeypatch.setattr(upload, "_upload", lambda *args: (_ for _ in ()).throw(
+        upload._QuotaExceeded("uploadLimitExceeded")))
+    assert upload._worker("channel", "", str(path), backlog=True) == "quota"
+    assert json.loads(state.read_text())["clip.mkv"]["status"] == "failed"
+
+
+def test_non_backlog_quota_worker_sets_three_hour_retry(backlog_env, monkeypatch):
+    recordings, _, state = backlog_env
+    path = recordings / "clip.mkv"
+    path.write_bytes(b"x")
+    state.write_text(json.dumps({"clip.mkv": {"status": "uploading", "channel": "channel",
+                                               "video_url": "https://youtube.com/watch?v=id"}}))
+    monkeypatch.setattr(upload, "_credentials", lambda: {})
+    monkeypatch.setattr(upload, "_upload", lambda *args: (_ for _ in ()).throw(
+        upload._QuotaExceeded("uploadLimitExceeded")))
+    assert upload._worker("channel", "https://youtube.com/watch?v=id", str(path),
+                          now_fn=lambda: 1234) == "quota"
+    saved = json.loads(state.read_text())["clip.mkv"]
+    assert saved == {"channel": "channel", "video_url": "https://youtube.com/watch?v=id",
+                     "status": "retry", "retry_at": 1234 + 3 * 60 * 60}
 

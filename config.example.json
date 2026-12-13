@@ -6,7 +6,10 @@
   "youtube_upload": {
     "enabled": false,
     "privacy": "private",
-    "credentials_file": "youtube_credentials.json"
+    "credentials_file": "youtube_credentials.json",
+    "retry": true,
+    "sweep_since": "",
+    "sweep_max": 3
   },
   "youtube_backlog": {
     "enabled": false,

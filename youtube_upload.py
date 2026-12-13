@@ -17,9 +17,18 @@ TIMEOUT = 120
 _lock = threading.Lock()
 _state_lock = threading.Lock()
 _active = set()
+_retry_thread = None
+_sweep_thread = None
+_background_lock = threading.Lock()
 BACKLOG_POLL_SECONDS = 300
 BACKLOG_RESET_DELAY = timedelta(minutes=10)
 BACKLOG_LIMIT_RETRY = timedelta(hours=3)
+UPLOAD_RETRY_SECONDS = 3 * 60 * 60
+RETRY_POLL_SECONDS = 5 * 60
+SWEEP_INITIAL_DELAY = 5 * 60
+SWEEP_INTERVAL = 6 * 60 * 60
+SWEEP_MIN_SIZE = 5 * 1024 * 1024
+SWEEP_MIN_AGE = 30 * 60
 
 
 def _log(channel, message):
@@ -343,8 +352,10 @@ def _query_position(session, token, total, credentials):
     _api_error(response)
 
 
-def _worker(channel, video_url, path, state_name=None, resume_entry=None):
+def _worker(channel, video_url, path, state_name=None, resume_entry=None, backlog=False,
+            now_fn=None, retrying=False):
     name = os.path.basename(path)
+    now_fn = now_fn or time.time
     with _lock:
         try:
             privacy = _privacy(_config(), channel)
@@ -361,12 +372,20 @@ def _worker(channel, video_url, path, state_name=None, resume_entry=None):
                     _log(channel, f"upload: finished, https://youtu.be/{video_id} ({privacy})")
                     return
                 except _ExpiredSignIn:
-                    _log(channel, "upload: Google sign-in expired - run tools/youtube_authorize.py again")
+                    if retrying:
+                        _log(channel, "upload: Google sign-in expired; retries paused until restart")
+                    else:
+                        _log(channel, "upload: Google sign-in expired - run tools/youtube_authorize.py again")
                     _set_entry(name, {"status": "failed"})
                     return "expired"
                 except _QuotaExceeded as error:
                     _log(channel, f"upload: failed ({str(error)[:120]})")
-                    _set_entry(name, {"status": "failed"})
+                    if backlog:
+                        _set_entry(name, {"status": "failed"})
+                    else:
+                        _set_entry(name, {"status": "retry",
+                                          "retry_at": now_fn() + UPLOAD_RETRY_SECONDS})
+                        _log(channel, "upload: limit reached, will retry automatically")
                     return "quota"
                 except (requests.RequestException, OSError) as error:
                     if attempt == 5:
@@ -391,6 +410,169 @@ def _worker(channel, video_url, path, state_name=None, resume_entry=None):
 def _config():
     import livemonitor_server
     return livemonitor_server.GLOBALS.get("youtube_upload", {})
+
+
+def _retry_loop(now_fn=None, sleep_fn=None, worker=None):
+    """Retry due non-backlog uploads; timing and worker are injectable for tests."""
+    now_fn = now_fn or time.time
+    sleep_fn = sleep_fn or time.sleep
+    worker = worker or _worker
+    while True:
+        state = _read_state()
+        for name, entry in state.items():
+            if not isinstance(entry, dict) or entry.get("status") != "retry":
+                continue
+            try:
+                due = float(entry.get("retry_at", float("inf"))) <= now_fn()
+            except (TypeError, ValueError):
+                due = False
+            if not due:
+                continue
+            with _state_lock:
+                if name in _active:
+                    continue
+                _active.add(name)
+            import livemonitor_server
+            path = os.path.join(livemonitor_server.GLOBALS.get("output_dir", ""), name)
+            if os.path.basename(name) != name or not os.path.isfile(path):
+                _set_entry(name, {"status": "failed"})
+                _log("upload", "upload: retry file is missing; marked failed")
+                with _state_lock:
+                    _active.discard(name)
+                continue
+            channel = entry.get("channel") or "upload"
+            video_url = entry.get("video_url") or ""
+            try:
+                if worker is _worker:
+                    result = worker(channel, video_url, path, retrying=True)
+                else:
+                    result = worker(channel, video_url, path)
+            except Exception as error:
+                _log(channel, f"upload: failed ({type(error).__name__})")
+                result = "failed"
+            finally:
+                with _state_lock:
+                    _active.discard(name)
+
+            if result is None:
+                _set_entry(name, {"status": "done"})
+            elif result == "quota":
+                _set_entry(name, {"status": "retry",
+                                  "retry_at": now_fn() + UPLOAD_RETRY_SECONDS})
+            elif result == "expired":
+                # Keep the due retry entry so a service restart resumes it.
+                _set_entry(name, {"status": "retry",
+                                  "retry_at": entry.get("retry_at", now_fn())})
+                if worker is not _worker:
+                    _log("upload", "upload: Google sign-in expired; retries paused until restart")
+                return
+            else:
+                _set_entry(name, {"status": "failed"})
+        sleep_fn(RETRY_POLL_SECONDS)
+
+
+def start_retry():
+    global _retry_thread
+    config = _config()
+    if not config.get("enabled", False) or config.get("retry", True) is False:
+        return False
+    with _background_lock:
+        if _retry_thread is not None and _retry_thread.is_alive():
+            return False
+        waiting = sum(1 for entry in _read_state().values()
+                      if isinstance(entry, dict) and entry.get("status") == "retry")
+        if waiting:
+            _log("upload", f"upload: {waiting} recording(s) waiting to retry")
+        _retry_thread = threading.Thread(target=_retry_loop, name="youtube-upload-retry", daemon=True)
+        _retry_thread.start()
+    return True
+
+
+def _sweep_once(now_fn=None, worker=None):
+    """Queue eligible old recordings without an upload or pending backlog entry."""
+    now_fn = now_fn or time.time
+    worker = worker or start_upload
+    config = _config()
+    since = str(config.get("sweep_since", "") or "").strip()
+    if not since:
+        return 0
+    try:
+        since_date = datetime.strptime(since, "%Y-%m-%d").date()
+        if since_date.isoformat() != since:
+            raise ValueError("sweep_since must use YYYY-MM-DD")
+    except ValueError:
+        _log("upload", "sweep: nothing to do")
+        return 0
+    try:
+        maximum = max(0, int(config.get("sweep_max", 3)))
+    except (TypeError, ValueError):
+        maximum = 3
+    if maximum == 0 or _channel_busy():
+        _log("upload", "sweep: nothing to do")
+        return 0
+
+    import livemonitor_server
+    output_dir = livemonitor_server.GLOBALS.get("output_dir", "")
+    recorded = _read_state()
+    pending = {item.get("file") for item in _pending_items(_read_backlog())}
+    cutoff = now_fn() - SWEEP_MIN_AGE
+    candidates = []
+    try:
+        entries = os.scandir(output_dir)
+    except OSError:
+        entries = None
+    if entries is not None:
+        with entries:
+            for item in entries:
+                name = item.name
+                lower = name.lower()
+                if (not item.is_file() or not lower.endswith((".mkv", ".mp4"))
+                        or re.search(r"\.f\d+\.", lower) or ".part" in lower or ".ytdl" in lower
+                        or name in recorded or name in pending):
+                    continue
+                try:
+                    stat = item.stat()
+                except OSError:
+                    continue
+                if stat.st_size < SWEEP_MIN_SIZE or stat.st_mtime > cutoff:
+                    continue
+                if datetime.fromtimestamp(stat.st_mtime, timezone.utc).date() < since_date:
+                    continue
+                candidates.append((stat.st_mtime, name, item.path))
+
+    queued = 0
+    for _, name, path in sorted(candidates)[:maximum]:
+        if _channel_busy():
+            break
+        if worker("", "", path):
+            _log("upload", f"sweep: queued {name}")
+            queued += 1
+    if queued == 0:
+        _log("upload", "sweep: nothing to do")
+    return queued
+
+
+def _sweep_loop(now_fn=None, sleep_fn=None, worker=None):
+    now_fn = now_fn or time.time
+    sleep_fn = sleep_fn or time.sleep
+    worker = worker or start_upload
+    sleep_fn(SWEEP_INITIAL_DELAY)
+    while True:
+        _sweep_once(now_fn=now_fn, worker=worker)
+        sleep_fn(SWEEP_INTERVAL)
+
+
+def start_sweeper():
+    global _sweep_thread
+    config = _config()
+    if not config.get("enabled", False) or not str(config.get("sweep_since", "") or "").strip():
+        return False
+    with _background_lock:
+        if _sweep_thread is not None and _sweep_thread.is_alive():
+            return False
+        _sweep_thread = threading.Thread(target=_sweep_loop, name="youtube-upload-sweep", daemon=True)
+        _sweep_thread.start()
+    return True
 
 
 def start_upload(channel, video_url, path):
@@ -558,7 +740,10 @@ def _backlog_loop(now_fn=None, sleep_fn=None, worker=None):
         _set_entry(name, {"status": "uploading", "channel": channel, "video_url": video_url})
         _log("upload", f"backlog: starting {name} ({int(data.get('count', 0)) + 1}/{per_day} today)")
         try:
-            result = worker(channel, video_url, full_path)
+            if worker is _worker:
+                result = worker(channel, video_url, full_path, backlog=True)
+            else:
+                result = worker(channel, video_url, full_path)
         finally:
             with _state_lock:
                 _active.discard(name)

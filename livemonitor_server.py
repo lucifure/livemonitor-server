@@ -1289,6 +1289,9 @@ def main():
     GLOBALS["min_free_gb"] = config.get("min_free_gb", 3)
     GLOBALS["repair_with_finished_video"] = config.get("repair_with_finished_video", True)
     GLOBALS["youtube_upload"] = config.get("youtube_upload", {"enabled": False})
+    GLOBALS["youtube_upload"].setdefault("retry", True)
+    GLOBALS["youtube_upload"].setdefault("sweep_since", "")
+    GLOBALS["youtube_upload"].setdefault("sweep_max", 3)
     GLOBALS["youtube_backlog"] = youtube_backlog_config(config)
     credentials_file = GLOBALS["youtube_upload"].get("credentials_file", "youtube_credentials.json")
     if not os.path.isabs(credentials_file):
@@ -1309,6 +1312,10 @@ def main():
     GLOBALS["channels"] = channels
     youtube_upload.resume_uploads()
     youtube_upload.start_backlog()
+    if GLOBALS["youtube_upload"].get("enabled") and GLOBALS["youtube_upload"].get("retry", True) is not False:
+        youtube_upload.start_retry()
+    if GLOBALS["youtube_upload"].get("enabled") and GLOBALS["youtube_upload"].get("sweep_since"):
+        youtube_upload.start_sweeper()
     if not channels:
         print("No channels configured in config.json.")
 
