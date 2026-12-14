@@ -195,6 +195,13 @@ def start_api(config, ctx):
                     "utc_offset_seconds": offset,
                 })
             if path == "/recordings":
+                try:
+                    import youtube_upload
+                    upload_state = youtube_upload.recordings_state_snapshot()
+                except Exception:
+                    upload_state = {}
+                if not isinstance(upload_state, dict):
+                    upload_state = {}
                 items = []
                 if os.path.isdir(output_dir):
                     for entry in os.scandir(output_dir):
@@ -213,12 +220,33 @@ def start_api(config, ctx):
                                     cached = key in duration_cache
                                 if not cached:
                                     enqueue(entry.name, entry.path, st.st_size, int(st.st_mtime))
+                            upload_entry = upload_state.get(entry.name)
+                            if not isinstance(upload_entry, dict):
+                                upload_entry = {}
+                            upload_status = upload_entry.get("status")
+                            video_id = upload_entry.get("video_id")
+                            if not isinstance(video_id, str) or not video_id:
+                                video_id = None
+                            if upload_status == "done":
+                                upload = {"status": "uploaded", "video_id": video_id, "retry_at": None}
+                            elif upload_status == "uploading":
+                                upload = {"status": "uploading", "video_id": None, "retry_at": None}
+                            elif upload_status == "retry":
+                                retry_at = upload_entry.get("retry_at")
+                                if isinstance(retry_at, bool) or not isinstance(retry_at, (int, float)):
+                                    retry_at = None
+                                upload = {"status": "waiting", "video_id": None, "retry_at": retry_at}
+                            elif upload_status == "failed":
+                                upload = {"status": "failed", "video_id": None, "retry_at": None}
+                            else:
+                                upload = {"status": "none", "video_id": None, "retry_at": None}
                             items.append({
                                 "name": entry.name,
                                 "size": st.st_size,
                                 "modified": int(st.st_mtime),
                                 "in_progress": progress,
                                 "duration": duration,
+                                "upload": upload,
                             })
                 items.sort(key=lambda x: x["modified"], reverse=True)
                 return self.send_json(200, {"recordings": items})

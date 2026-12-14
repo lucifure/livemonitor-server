@@ -57,6 +57,12 @@ def _read_state():
         return {}
 
 
+def recordings_state_snapshot():
+    """Return one locked snapshot of upload entries for the recordings API."""
+    with _state_lock:
+        return _read_state()
+
+
 def _write_state(state):
     path = _state_path()
     if not path:

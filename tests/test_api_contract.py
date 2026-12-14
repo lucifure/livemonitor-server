@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import api_server
+import livemonitor_server
 
 
 @contextmanager
@@ -64,10 +65,11 @@ def test_existing_api_response_shapes_and_status_codes(tmp_path):
         assert status == 200
         assert {"recordings"} == json.loads(data).keys()
         row = json.loads(data)["recordings"][0]
-        assert {"name", "size", "modified", "in_progress", "duration"} == row.keys()
+        assert {"name", "size", "modified", "in_progress", "duration", "upload"} == row.keys()
         assert isinstance(row["name"], str) and isinstance(row["size"], int)
         assert isinstance(row["modified"], int) and isinstance(row["in_progress"], bool)
         assert row["duration"] is None
+        assert row["upload"] == {"status": "none", "video_id": None, "retry_at": None}
 
         status, _, data = request(server, "GET", "/logs?limit=1")
         decoded_logs = json.loads(data)
@@ -92,6 +94,40 @@ def test_recordings_list_excludes_repair_folder_and_shows_joined_files(tmp_path)
     names = [row["name"] for row in json.loads(payload)["recordings"]]
     assert status == 200
     assert sorted(names) == ["visible.mkv", "visible_joined.mkv"]
+
+
+def test_recordings_upload_status_mappings(tmp_path):
+    state_path = tmp_path / "youtube_uploads.json"
+    livemonitor_server.GLOBALS["youtube_upload_state_file"] = str(state_path)
+    entries = {
+        "done.mp4": {"status": "done", "video_id": "abc123", "credential": "secret"},
+        "active.mp4": {"status": "uploading", "token": "secret"},
+        "retry.mp4": {"status": "retry", "retry_at": 1234567890},
+        "failed.mp4": {"status": "failed", "error": "private details"},
+        "other.mp4": {"status": "done", "video_id": "wrong"},
+    }
+    state_path.write_text(json.dumps(entries), encoding="utf-8")
+    for name in ("done.mp4", "active.mp4", "retry.mp4", "failed.mp4", "plain.mp4"):
+        (tmp_path / name).write_bytes(b"x")
+    with api(tmp_path) as (server, _):
+        status, _, payload = request(server, "GET", "/recordings")
+    assert status == 200
+    rows = {row["name"]: row for row in json.loads(payload)["recordings"]}
+    assert rows["done.mp4"]["upload"] == {"status": "uploaded", "video_id": "abc123", "retry_at": None}
+    assert rows["active.mp4"]["upload"] == {"status": "uploading", "video_id": None, "retry_at": None}
+    assert rows["retry.mp4"]["upload"] == {"status": "waiting", "video_id": None, "retry_at": 1234567890}
+    assert rows["failed.mp4"]["upload"] == {"status": "failed", "video_id": None, "retry_at": None}
+    assert rows["plain.mp4"]["upload"] == {"status": "none", "video_id": None, "retry_at": None}
+    assert "credential" not in payload.decode() and "secret" not in payload.decode()
+
+
+def test_recordings_upload_missing_state_file_returns_none(tmp_path):
+    livemonitor_server.GLOBALS["youtube_upload_state_file"] = str(tmp_path / "missing.json")
+    (tmp_path / "clip.mp4").write_bytes(b"x")
+    with api(tmp_path) as (server, _):
+        _, _, payload = request(server, "GET", "/recordings")
+    row = json.loads(payload)["recordings"][0]
+    assert row["upload"] == {"status": "none", "video_id": None, "retry_at": None}
 
 
 def test_auth_and_recording_status_codes(tmp_path):
@@ -216,7 +252,7 @@ def test_duration_worker_cache_and_thumbnail_lifecycle(tmp_path, monkeypatch):
         status, _, payload = request(server, "GET", "/recordings")
         row = json.loads(payload)["recordings"][0]
         assert row["duration"] == 12
-        assert set(row) == {"name", "size", "modified", "in_progress", "duration"}
+        assert set(row) == {"name", "size", "modified", "in_progress", "duration", "upload"}
         assert len(json.loads(payload)["recordings"]) == 1
         status, headers, body = request(server, "GET", "/thumbnails/clip.mp4")
         assert status == 200 and headers["Content-Type"] == "image/jpeg"
