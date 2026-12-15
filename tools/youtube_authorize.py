@@ -13,7 +13,10 @@ import requests
 
 AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
-SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
 
 
 class Callback(http.server.BaseHTTPRequestHandler):
@@ -45,7 +48,7 @@ def main():
     port = server.server_port
     redirect = f"http://127.0.0.1:{port}"
     params = {"client_id": client_id, "redirect_uri": redirect, "response_type": "code",
-              "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state}
+              "scope": " ".join(SCOPES), "access_type": "offline", "prompt": "consent", "state": state}
     auth_url = AUTH + "?" + urllib.parse.urlencode(params)
     print("Open this Google sign-in URL in a browser:")
     print(auth_url)
@@ -67,18 +70,32 @@ def main():
                               "client_secret": client_secret, "redirect_uri": redirect,
                               "grant_type": "authorization_code"}, timeout=120)
     response.raise_for_status()
-    refresh_token = response.json().get("refresh_token")
+    token_data = response.json()
+    refresh_token = token_data.get("refresh_token")
     if not refresh_token:
         raise SystemExit("Google did not return a refresh token. Run the authorization again.")
     destination = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                "youtube_credentials.json")
+    if os.path.exists(destination):
+        backup = destination + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+        if os.path.exists(backup):
+            raise SystemExit("A credentials backup already exists for this timestamp; refusing to overwrite it.")
+        import shutil
+        shutil.copy2(destination, backup)
+        print("Existing credentials backed up to " + os.path.basename(backup) + ".")
+    granted_scopes = token_data.get("scope", "").split()
     fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         json.dump({"client_id": client_id, "client_secret": client_secret,
-                   "refresh_token": refresh_token}, stream, indent=2)
+                   "refresh_token": refresh_token, "scopes": granted_scopes}, stream, indent=2)
         stream.write("\n")
     os.chmod(destination, 0o600)
+    with open(destination, encoding="utf-8") as stream:
+        saved_credentials = json.load(stream)
     print("Credentials saved with file permissions 600.")
+    print("Granted scopes:")
+    for scope in saved_credentials["scopes"]:
+        print(scope)
     print("Copy youtube_credentials.json to the VM project folder, run chmod 600 there, then enable youtube_upload in config.json.")
 
 
