@@ -69,7 +69,8 @@ def test_existing_api_response_shapes_and_status_codes(tmp_path):
         assert isinstance(row["name"], str) and isinstance(row["size"], int)
         assert isinstance(row["modified"], int) and isinstance(row["in_progress"], bool)
         assert row["duration"] is None
-        assert row["upload"] == {"status": "none", "video_id": None, "retry_at": None}
+        assert row["upload"] == {"status": "none", "video_id": None, "retry_at": None,
+                                 "yt_status": None, "yt_privacy": None, "yt_reason": None, "yt_checked_at": None}
 
         status, _, data = request(server, "GET", "/logs?limit=1")
         decoded_logs = json.loads(data)
@@ -113,11 +114,12 @@ def test_recordings_upload_status_mappings(tmp_path):
         status, _, payload = request(server, "GET", "/recordings")
     assert status == 200
     rows = {row["name"]: row for row in json.loads(payload)["recordings"]}
-    assert rows["done.mp4"]["upload"] == {"status": "uploaded", "video_id": "abc123", "retry_at": None}
-    assert rows["active.mp4"]["upload"] == {"status": "uploading", "video_id": None, "retry_at": None}
-    assert rows["retry.mp4"]["upload"] == {"status": "waiting", "video_id": None, "retry_at": 1234567890}
-    assert rows["failed.mp4"]["upload"] == {"status": "failed", "video_id": None, "retry_at": None}
-    assert rows["plain.mp4"]["upload"] == {"status": "none", "video_id": None, "retry_at": None}
+    null_yt = {"yt_status": None, "yt_privacy": None, "yt_reason": None, "yt_checked_at": None}
+    assert rows["done.mp4"]["upload"] == {"status": "uploaded", "video_id": "abc123", "retry_at": None, **null_yt}
+    assert rows["active.mp4"]["upload"] == {"status": "uploading", "video_id": None, "retry_at": None, **null_yt}
+    assert rows["retry.mp4"]["upload"] == {"status": "waiting", "video_id": None, "retry_at": 1234567890, **null_yt}
+    assert rows["failed.mp4"]["upload"] == {"status": "failed", "video_id": None, "retry_at": None, **null_yt}
+    assert rows["plain.mp4"]["upload"] == {"status": "none", "video_id": None, "retry_at": None, **null_yt}
     assert "credential" not in payload.decode() and "secret" not in payload.decode()
 
 
@@ -127,7 +129,8 @@ def test_recordings_upload_missing_state_file_returns_none(tmp_path):
     with api(tmp_path) as (server, _):
         _, _, payload = request(server, "GET", "/recordings")
     row = json.loads(payload)["recordings"][0]
-    assert row["upload"] == {"status": "none", "video_id": None, "retry_at": None}
+    assert row["upload"] == {"status": "none", "video_id": None, "retry_at": None,
+                             "yt_status": None, "yt_privacy": None, "yt_reason": None, "yt_checked_at": None}
 
 
 def test_auth_and_recording_status_codes(tmp_path):

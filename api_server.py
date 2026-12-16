@@ -240,6 +240,12 @@ def start_api(config, ctx):
                                 upload = {"status": "failed", "video_id": None, "retry_at": None}
                             else:
                                 upload = {"status": "none", "video_id": None, "retry_at": None}
+                            upload.update({
+                                "yt_status": upload_entry.get("yt_status") or None,
+                                "yt_privacy": upload_entry.get("yt_privacy") or None,
+                                "yt_reason": upload_entry.get("yt_rejection_reason") or upload_entry.get("yt_failure_reason") or None,
+                                "yt_checked_at": upload_entry.get("yt_checked_at") or None,
+                            })
                             items.append({
                                 "name": entry.name,
                                 "size": st.st_size,

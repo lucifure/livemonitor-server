@@ -12,6 +12,8 @@ import requests
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
+READONLY_SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
 CHUNK_SIZE = 8 * 1024 * 1024
 TIMEOUT = 120
 _lock = threading.Lock()
@@ -19,7 +21,9 @@ _state_lock = threading.Lock()
 _active = set()
 _retry_thread = None
 _sweep_thread = None
+_status_thread = None
 _background_lock = threading.Lock()
+STATUS_INITIAL_DELAY = 60
 BACKLOG_POLL_SECONDS = 300
 BACKLOG_RESET_DELAY = timedelta(minutes=10)
 BACKLOG_LIMIT_RETRY = timedelta(hours=3)
@@ -98,6 +102,142 @@ def _update_entry(name, fields):
         previous.update(fields)
         state[name] = previous
         _write_state(state)
+
+
+class _StatusCheckStopped(Exception):
+    pass
+
+
+def _status_config():
+    import livemonitor_server
+    return livemonitor_server.GLOBALS.get("youtube_status_check", {})
+
+
+def _status_check_once(now_fn=None, get_fn=None):
+    """Check uploaded video status and merge the returned fields into state."""
+    now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+    get_fn = get_fn or requests.get
+    cfg = _status_config()
+    try:
+        credentials = _credentials()
+    except Exception:
+        _log("upload", "yt-check: credentials unavailable")
+        return 0
+    scopes = credentials.get("scopes", [])
+    if not isinstance(scopes, list) or READONLY_SCOPE not in scopes:
+        _log("upload", "yt-check: read-only scope missing, disabled")
+        raise _StatusCheckStopped()
+    try:
+        token = _refresh(credentials)
+    except Exception as error:
+        _log("upload", f"yt-check: token refresh failed ({type(error).__name__})")
+        return 0
+    state = _read_state()
+    expected_privacy = _config().get("privacy", "private")
+    if expected_privacy not in ("private", "unlisted"):
+        expected_privacy = "private"
+    eligible = []
+    now = now_fn()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    for name, entry in state.items():
+        if not isinstance(entry, dict) or entry.get("status") != "done" or not entry.get("video_id"):
+            continue
+        if entry.get("yt_status") == "processed" and entry.get("yt_privacy") == expected_privacy:
+            checked = entry.get("yt_checked_at")
+            try:
+                checked_at = datetime.fromisoformat(checked.replace("Z", "+00:00"))
+                if checked_at.tzinfo is None:
+                    checked_at = checked_at.replace(tzinfo=timezone.utc)
+                if (now - checked_at).total_seconds() < 86400:
+                    continue
+            except (AttributeError, TypeError, ValueError):
+                pass
+        eligible.append((name, str(entry["video_id"])))
+    if not eligible:
+        _log("upload", "yt-check: checked 0 videos")
+        return 0
+    if _channel_busy():
+        return 0
+    checked_count = 0
+    for start in range(0, len(eligible), 50):
+        batch = eligible[start:start + 50]
+        try:
+            response = get_fn(VIDEOS_URL, params={"part": "status", "id": ",".join(v for _, v in batch)},
+                              headers={"Authorization": "Bearer " + token}, timeout=TIMEOUT)
+        except Exception as error:
+            _log("upload", f"yt-check: request failed ({type(error).__name__})")
+            return checked_count
+        if response.status_code >= 400:
+            reason = _error_reason(response)
+            if response.status_code in (401, 403) and reason.lower() in ("insufficientpermissions", "insufficient_permissions", "forbidden"):
+                _log("upload", "yt-check: read-only permission rejected, disabled until restart")
+                raise _StatusCheckStopped()
+            if response.status_code == 403 and "quota" in reason.lower() or response.status_code >= 500:
+                _log("upload", f"yt-check: cycle skipped ({reason})")
+                return checked_count
+            _log("upload", f"yt-check: request failed ({reason})")
+            return checked_count
+        try:
+            items = response.json().get("items", [])
+        except (ValueError, AttributeError):
+            _log("upload", "yt-check: invalid response")
+            return checked_count
+        returned = {item.get("id"): item.get("status", {}) for item in items if isinstance(item, dict)}
+        for name, video_id in batch:
+            status = returned.get(video_id)
+            fields = {"yt_checked_at": now.isoformat().replace("+00:00", "Z")}
+            if status is None:
+                fields.update(yt_status="missing", yt_privacy="", yt_failure_reason="", yt_rejection_reason="")
+            else:
+                fields.update(yt_status=status.get("uploadStatus", ""),
+                              yt_privacy=status.get("privacyStatus", ""),
+                              yt_failure_reason=status.get("failureReason", ""),
+                              yt_rejection_reason=status.get("rejectionReason", ""))
+            before = _read_state().get(name, {})
+            changed = any(before.get(key) != value for key, value in fields.items() if key != "yt_checked_at")
+            _update_entry(name, fields)
+            checked_count += 1
+            if fields.get("yt_privacy") and fields["yt_privacy"] != "private":
+                _log("upload", f"yt-check: warning {name} privacy is {fields['yt_privacy']}")
+            if changed:
+                reason = fields.get("yt_rejection_reason") or fields.get("yt_failure_reason") or ""
+                _log("upload", f"yt-check: {name} {fields['yt_status']} ({reason})")
+    _log("upload", f"yt-check: checked {checked_count} videos")
+    return checked_count
+
+
+def _status_loop(sleep_fn=None):
+    sleep_fn = sleep_fn or time.sleep
+    try:
+        sleep_fn(STATUS_INITIAL_DELAY)
+    except Exception:
+        return
+    while True:
+        try:
+            _status_check_once()
+        except _StatusCheckStopped:
+            return
+        except Exception as error:
+            _log("upload", f"yt-check: failed ({type(error).__name__})")
+        try:
+            interval = max(1, int(_status_config().get("interval_minutes", 30))) * 60
+        except (TypeError, ValueError):
+            interval = 30 * 60
+        sleep_fn(interval)
+
+
+def start_status_checker():
+    global _status_thread
+    config = _status_config()
+    if not config.get("enabled", True):
+        return False
+    with _background_lock:
+        if _status_thread is not None and getattr(_status_thread, "is_alive", lambda: False)():
+            return False
+        _status_thread = threading.Thread(target=_status_loop, name="youtube-status-check", daemon=True)
+        _status_thread.start()
+    return True
 
 
 _RECORDING_SUFFIX = re.compile(r"_(\d{8})_(\d{2}-\d{2}-\d{2})$")

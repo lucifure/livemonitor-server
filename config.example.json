@@ -16,6 +16,10 @@
     "per_day": 4,
     "file": "youtube_backlog.json"
   },
+  "youtube_status_check": {
+    "enabled": true,
+    "interval_minutes": 30
+  },
   "poll_interval_seconds": 60,
   "channels": [
     {

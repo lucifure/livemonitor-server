@@ -1298,6 +1298,9 @@ def main():
         credentials_file = os.path.join(PROJECT_DIR, credentials_file)
     GLOBALS["youtube_upload"]["credentials_file"] = credentials_file
     GLOBALS["youtube_upload_state_file"] = os.path.join(PROJECT_DIR, "youtube_uploads.json")
+    GLOBALS["youtube_status_check"] = config.get("youtube_status_check", {"enabled": True, "interval_minutes": 30})
+    GLOBALS["youtube_status_check"].setdefault("enabled", True)
+    GLOBALS["youtube_status_check"].setdefault("interval_minutes", 30)
     GLOBALS["cookies_file"] = config.get("cookies_file", "")
     cookies_path = GLOBALS["cookies_file"]
     if not cookies_path:
@@ -1316,6 +1319,8 @@ def main():
         youtube_upload.start_retry()
     if GLOBALS["youtube_upload"].get("enabled") and GLOBALS["youtube_upload"].get("sweep_since"):
         youtube_upload.start_sweeper()
+    if GLOBALS["youtube_status_check"].get("enabled", True):
+        youtube_upload.start_status_checker()
     if not channels:
         print("No channels configured in config.json.")
 

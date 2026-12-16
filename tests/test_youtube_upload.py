@@ -27,12 +27,61 @@ class Response:
 def setup_upload(tmp_path, monkeypatch):
     state = tmp_path / "youtube_uploads.json"
     creds = tmp_path / "youtube_credentials.json"
-    creds.write_text(json.dumps({"client_id": "CLIENT", "client_secret": "SECRET", "refresh_token": "REFRESH"}))
+    creds.write_text(json.dumps({"client_id": "CLIENT", "client_secret": "SECRET", "refresh_token": "REFRESH",
+                                 "scopes": [upload.READONLY_SCOPE]}))
     server.GLOBALS = {"youtube_upload_state_file": str(state), "output_dir": str(tmp_path),
                       "youtube_upload": {"enabled": True, "privacy": "private", "credentials_file": str(creds)}}
     monkeypatch.setattr(upload, "_log", lambda *_: None)
     upload._active.clear()
     return tmp_path, state
+
+
+def test_status_checker_processed_rejected_missing_and_preserves_video_id(setup_upload, monkeypatch):
+    _, state_path = setup_upload
+    state_path.write_text(json.dumps({
+        "processed.mp4": {"status": "done", "video_id": "p1", "custom": "kept"},
+        "rejected.mp4": {"status": "done", "video_id": "r1"},
+        "missing.mp4": {"status": "done", "video_id": "m1"},
+    }))
+    monkeypatch.setattr(upload, "_refresh", lambda _: "ACCESS")
+    responses = iter([
+        Response(200, {"items": [
+            {"id": "p1", "status": {"uploadStatus": "processed", "privacyStatus": "private"}},
+            {"id": "r1", "status": {"uploadStatus": "rejected", "rejectionReason": "copyright", "privacyStatus": "private"}},
+        ]}),
+        Response(200, {"items": []}),
+    ])
+    calls = []
+    def get(url, **kwargs):
+        calls.append(kwargs)
+        return next(responses)
+    assert upload._status_check_once(now_fn=lambda: datetime(2026, 12, 16, tzinfo=upload.timezone.utc), get_fn=get) == 3
+    result = json.loads(state_path.read_text())
+    assert result["processed.mp4"]["yt_status"] == "processed"
+    assert result["processed.mp4"]["video_id"] == "p1"
+    assert result["processed.mp4"]["custom"] == "kept"
+    assert result["rejected.mp4"]["yt_rejection_reason"] == "copyright"
+    assert result["missing.mp4"]["yt_status"] == "missing"
+    assert calls[0]["params"]["part"] == "status"
+
+
+def test_status_checker_missing_scope_stops_without_http(setup_upload, monkeypatch):
+    _, _ = setup_upload
+    import livemonitor_server
+    creds = livemonitor_server.GLOBALS["youtube_upload"]["credentials_file"]
+    open(creds, "w").write(json.dumps({"client_id": "x", "client_secret": "y", "refresh_token": "z", "scopes": []}))
+    monkeypatch.setattr(upload.requests, "get", lambda *a, **k: pytest.fail("unexpected HTTP call"))
+    with pytest.raises(upload._StatusCheckStopped):
+        upload._status_check_once()
+
+
+def test_status_checker_403_permission_stops(setup_upload, monkeypatch):
+    _, state_path = setup_upload
+    state_path.write_text(json.dumps({"clip.mp4": {"status": "done", "video_id": "x"}}))
+    monkeypatch.setattr(upload, "_refresh", lambda _: "ACCESS")
+    response = Response(403, {"error": {"errors": [{"reason": "insufficientPermissions"}]}})
+    with pytest.raises(upload._StatusCheckStopped):
+        upload._status_check_once(get_fn=lambda *a, **k: response)
 
 
 TITLE_CASES = [
