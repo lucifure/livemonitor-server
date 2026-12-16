@@ -12,3 +12,5 @@ __pycache__/
 .pytest_cache/
 ytdlp-logs/
 thumbs/
+
+youtube_credentials.json*
