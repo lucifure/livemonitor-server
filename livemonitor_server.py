@@ -41,6 +41,7 @@ FALLBACK_NOT_LIVE_AT = {}
 FALLBACK_LAST_SUMMARY = {}
 FALLBACK_FAILURE_KIND = {}
 WORKING_CLIENTS = {}
+LIVE_CHECK_PROXY_FAILURES = {}
 PLAYER_CLIENTS = ("default", "tv", "mweb", "android_vr")
 
 
@@ -112,6 +113,16 @@ def clear_logs():
 def set_state(name, **kwargs):
     with STATE_LOCK:
         STATE.setdefault(name, {}).update(kwargs)
+
+
+def _safe_proxy_error(error, proxy):
+    """Keep proxy diagnostics useful without exposing configured proxy details."""
+    message = str(error)
+    if proxy:
+        message = message.replace(str(proxy), "[proxy]")
+    message = re.sub(r"(?i)https?://[^\s/@]+(?::[^\s/@]*)?@[^\s,)]+", "[proxy]", message)
+    message = re.sub(r"(?i)https?://[^\s,)]+", "[proxy]", message)
+    return message[:200]
 
 
 def get_status():
@@ -273,6 +284,7 @@ def check_live(channel_url, proxy, channel_name):
             options["proxies"] = {"http": proxy, "https": proxy}
         return requests.get(channel_url, **options)
 
+    proxy_failed = False
     try:
         request_options = {
             "headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
@@ -283,12 +295,26 @@ def check_live(channel_url, proxy, channel_name):
         # A configured proxy gets exactly one direct retry.  This is useful
         # when the local proxy has restarted, but avoids hiding other errors.
         if proxy and ("proxy" in str(e).lower() or isinstance(e, requests.exceptions.ProxyError)):
-            log(channel_name, f"live-check via proxy failed: {e}; retrying directly")
+            proxy_failed = True
+            failure = _safe_proxy_error(e, proxy)
+            now = time.time()
+            state = LIVE_CHECK_PROXY_FAILURES.get(channel_name)
+            if state is None:
+                LIVE_CHECK_PROXY_FAILURES[channel_name] = {
+                    "count": 1, "window_count": 1, "summary_at": now
+                }
+                log(channel_name, f"live-check via proxy failed: {failure}; retrying directly")
+            else:
+                state["count"] += 1
+                state["window_count"] += 1
+                if now - state["summary_at"] >= 3600:
+                    log(channel_name, f"live-check: proxy failed {state['window_count']} times in the last 60 min, direct checks OK")
+                    state["window_count"] = 0
+                    state["summary_at"] = now
             try:
                 resp = request(False)
-                log(channel_name, "live-check succeeded directly after proxy failure")
             except Exception as direct_error:
-                log(channel_name, f"live-check direct retry failed: {direct_error}")
+                log(channel_name, f"live-check direct retry failed: {_safe_proxy_error(direct_error, proxy)}")
                 set_state(channel_name, last_error=f"request failed: {direct_error}")
                 return None
         else:
@@ -301,6 +327,11 @@ def check_live(channel_url, proxy, channel_name):
         set_state(channel_name, last_error=f"HTTP {resp.status_code}",
                   backoff_seconds=300 if resp.status_code == 429 else 0)
         return None
+
+    if not proxy_failed and channel_name in LIVE_CHECK_PROXY_FAILURES:
+        previous = LIVE_CHECK_PROXY_FAILURES.pop(channel_name)
+        if previous["count"]:
+            log(channel_name, f"live-check: proxy working again ({previous['count']} failures)")
 
     data = extract_player_response(resp.text)
     if not data:
@@ -317,6 +348,8 @@ def check_live(channel_url, proxy, channel_name):
         return None
 
     video_details = data.get("videoDetails") or {}
+    if proxy_failed and video_details.get("isLiveContent"):
+        log(channel_name, "live-check succeeded directly after proxy failure")
     playability = data.get("playabilityStatus") or {}
     streaming_data = data.get("streamingData") or {}
 
@@ -658,16 +691,16 @@ def fallback_check_live(channel_url, proxy, channel_name):
             continue
         output = f"{result.stdout or ''}\n{result.stderr or ''}"
         saw_bot_check = saw_bot_check or _looks_like_bot_check(output)
+        direct_after_proxy_failure = False
         if proxy and result.returncode and "proxy" in output.lower():
             log(channel_name, "yt-dlp live-check via proxy failed; retrying directly")
             direct_cmd = cmd[:]
             direct_cmd[direct_cmd.index("--proxy"):direct_cmd.index("--proxy") + 2] = []
             try:
                 result = subprocess.run(direct_cmd, capture_output=True, text=True, timeout=30, check=False)
+                direct_after_proxy_failure = True
                 output = f"{result.stdout or ''}\n{result.stderr or ''}"
                 saw_bot_check = saw_bot_check or _looks_like_bot_check(output)
-                if result.returncode == 0:
-                    log(channel_name, "yt-dlp live-check succeeded directly after proxy failure")
             except Exception as e:
                 output = str(e)
                 outcomes.append((client, "error", _fallback_output_reason(output)))
@@ -678,6 +711,8 @@ def fallback_check_live(channel_url, proxy, channel_name):
             valid_id = len(fields) == 3 and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", fields[1].strip())
             if len(fields) == 3 and fields[0].strip().lower() == "true" and valid_id:
                 outcome = "live"
+                if direct_after_proxy_failure:
+                    log(channel_name, "yt-dlp live-check succeeded directly after proxy failure")
                 WORKING_CLIENTS[channel_name] = client
                 set_state(channel_name, last_error=None, backoff_seconds=0, blocked_since=0.0)
                 BLOCKED_PAGE_CHECKS.pop(channel_name, None)

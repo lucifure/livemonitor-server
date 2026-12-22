@@ -57,6 +57,7 @@ def clean_state(monkeypatch):
     server.FALLBACK_LAST_SUMMARY.clear()
     server.FALLBACK_FAILURE_KIND.clear()
     server.WORKING_CLIENTS.clear()
+    server.LIVE_CHECK_PROXY_FAILURES.clear()
     monkeypatch.setattr(server, "log", lambda name, message: server.LOG_BUFFER.append(message))
 
 
@@ -560,6 +561,63 @@ def test_proxy_failure_retries_once_directly(monkeypatch):
     assert server.check_live("https://youtube.com/@a", "http://proxy", "a")["video_id"] == "abc"
     assert seen == [True, False]
     assert any("succeeded directly" in x for x in server.LOG_BUFFER)
+
+
+def test_proxy_failure_log_is_clipped_and_hides_proxy_details(monkeypatch):
+    def get(*args, **kwargs):
+        if "proxies" in kwargs:
+            raise requests.exceptions.ProxyError(
+                "http://alice:secret@proxy.example:8080 " + "x" * 300)
+        return response(player_html())
+    monkeypatch.setattr(requests, "get", get)
+    server.check_live("https://youtube.com/@a", "http://alice:secret@proxy.example:8080", "a")
+    failure = next(line for line in server.LOG_BUFFER if "live-check via proxy failed" in line)
+    assert len(failure.split("failed: ", 1)[1].split("; retrying", 1)[0]) == 200
+    assert "alice" not in failure and "secret" not in failure and "proxy.example" not in failure
+
+
+def test_proxy_failures_are_counted_summarized_and_recovery_logged(monkeypatch):
+    now = [1000]
+    monkeypatch.setattr(server.time, "time", lambda: now[0])
+    proxy_failing = [True]
+    def get(*args, **kwargs):
+        if "proxies" in kwargs and proxy_failing[0]:
+            raise requests.exceptions.ProxyError("proxy unavailable")
+        return response(player_html())
+    monkeypatch.setattr(requests, "get", get)
+    for _ in range(4):
+        server.check_live("https://youtube.com/@a", "http://proxy", "a")
+    assert sum("live-check via proxy failed" in line for line in server.LOG_BUFFER) == 1
+    assert not any("proxy failed" in line and "times in the last 60 min" in line
+                   for line in server.LOG_BUFFER)
+    now[0] += 3600
+    server.check_live("https://youtube.com/@a", "http://proxy", "a")
+    assert sum("proxy failed 5 times in the last 60 min" in line for line in server.LOG_BUFFER) == 1
+    proxy_failing[0] = False
+    server.check_live("https://youtube.com/@a", "http://proxy", "a")
+    assert sum("proxy working again (5 failures)" in line for line in server.LOG_BUFFER) == 1
+
+
+def test_direct_retry_failure_is_logged_every_time(monkeypatch):
+    def get(*args, **kwargs):
+        if "proxies" in kwargs:
+            raise requests.exceptions.ProxyError("proxy unavailable")
+        raise requests.ConnectionError("direct unavailable")
+    monkeypatch.setattr(requests, "get", get)
+    for _ in range(3):
+        assert server.check_live("https://youtube.com/@a", "http://proxy", "a") is None
+    assert sum("live-check direct retry failed" in line for line in server.LOG_BUFFER) == 3
+    assert sum("live-check via proxy failed" in line for line in server.LOG_BUFFER) == 1
+
+
+def test_direct_success_is_logged_only_when_live(monkeypatch):
+    def get(*args, **kwargs):
+        if "proxies" in kwargs:
+            raise requests.exceptions.ProxyError("proxy unavailable")
+        return response(player_html(live=False))
+    monkeypatch.setattr(requests, "get", get)
+    server.check_live("https://youtube.com/@a", "http://proxy", "a")
+    assert not any("succeeded directly" in line for line in server.LOG_BUFFER)
 
 
 def test_paused_channel_is_saved_and_recreated_paused(tmp_path, monkeypatch):
